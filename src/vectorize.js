@@ -635,18 +635,34 @@ export function mergeShades(data, labels, idx, w, h, pal) {
   for (let p = 0; p < idx.length; p++) if (idx[p] >= 0 && labels[p]) area[idx[p]]++;
   const par = Array.from({ length: K }, (_, i) => i);
   const find = (i) => { while (par[i] !== i) i = par[i] = par[par[i]]; return i; };
-  let merged = 0;
+  const close = (a, b) => {
+    const A = pal[a].lab, B = pal[b].lab;
+    return Math.abs(A[0] - B[0]) <= SHADE_L && Math.hypot(A[1] - B[1], A[2] - B[2]) <= SHADE_AB;
+  };
+  // Pasangan diurutkan dari batas paling lembut. Gabung kelompok hanya bila SEMUA anggotanya saling dekat (bukan
+  // berantai): tanpa ini abu piring -> bayangan -> cokelat tua -> garis tepi tersambung jadi satu warna (uji kalkun).
+  const pairs = [];
   for (let a = 0; a < K; a++) {
     for (let b = a + 1; b < K; b++) {
       const k = a * K + b;
-      if (cnt[k] < 50 || soft[k] / cnt[k] < SHADE_SOFT) continue;
-      const A = pal[a].lab, B = pal[b].lab;
-      if (Math.abs(A[0] - B[0]) > SHADE_L || Math.hypot(A[1] - B[1], A[2] - B[2]) > SHADE_AB) continue;
+      if (cnt[k] < 50 || soft[k] / cnt[k] < SHADE_SOFT || !close(a, b)) continue;
       // warna nyaris tak berwarna (abu/putih/hitam): beda terang di situ biasanya memang bidang berbeda
+      const A = pal[a].lab, B = pal[b].lab;
       if (Math.hypot(A[1], A[2]) < 12 && Math.hypot(B[1], B[2]) < 12) continue;
-      const ra = find(a), rb = find(b);
-      if (ra !== rb) { par[rb] = ra; merged++; }
+      pairs.push([a, b, soft[k] / cnt[k]]);
     }
+  }
+  pairs.sort((u, v) => v[2] - u[2]);
+  let merged = 0;
+  for (const [a, b] of pairs) {
+    const ra = find(a), rb = find(b);
+    if (ra === rb) continue;
+    let ok = true;
+    for (let x = 0; x < K && ok; x++) {
+      if (find(x) !== ra) continue;
+      for (let y = 0; y < K; y++) if (find(y) === rb && !close(x, y)) { ok = false; break; }
+    }
+    if (ok) { par[rb] = ra; merged++; }
   }
   if (!merged) return { pal, idx, merged: 0 };
   // warna baru = rata-rata Lab berbobot luas tiap anggota kelompok
@@ -1465,6 +1481,8 @@ export function traceImageData(imgd, opts = {}) {
 
   let bg = { mask: new Uint8Array(w * h), ratio: 0, info: null };
   if (removeBg) bg = detectBackground(imgd, { tol: bgTol, shadow, holes });
+  // stiker berpinggiran tipis + bayangan jatuh: siluet = isi bergaris tepi dilebarkan selebar pinggiran (lihat stickerEdge)
+  if (removeBg && shadow && opts.stickerEdge !== false) bg.sticker = stickerEdge(imgd, bg.mask);
   // Segel celah otomatis untuk gaya lembut tanpa garis tepi (mode gradien) di latar terang. r ~ sisi/380 (4 px di 1536):
   // r 8 sudah mulai mengisi sela jalur sirkuit dengan putih.
   const seal = opts.sealGaps ?? (gradient && !holes);
@@ -1527,6 +1545,25 @@ export function traceImageData(imgd, opts = {}) {
         if (labels[p] === o.index && v >= 0) lab[y * cw + x] = bi.forced && bi.ring[y * cw + x] ? bi.index : v;
       }
     }
+    // Stiker: pita pinggiran (di luar inti, dalam lebar d) = satu warna krem (median sumbernya), bukan krem/abu belang
+    const stk = bg.sticker && bg.sticker.applied ? bg.sticker.rim : null;
+    if (stk) {
+      const rs = [], gs = [], bs2 = [];
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+        const p = (y + y0) * w + (x + x0);
+        if (labels[p] === o.index && stk[p]) { rs.push(data[p * 4]); gs.push(data[p * 4 + 1]); bs2.push(data[p * 4 + 2]); }
+      }
+      if (rs.length > 20) {
+        const med = (a) => { a.sort((u, v) => u - v); return a[a.length >> 1]; };
+        const t = toLab([med(rs), med(gs), med(bs2)]);
+        let ri = 0, bd = Infinity;
+        pal.forEach((c, i) => { const dd = (t[0] - c.lab[0]) ** 2 + (t[1] - c.lab[1]) ** 2 + (t[2] - c.lab[2]) ** 2; if (dd < bd) { bd = dd; ri = i; } });
+        for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+          const p = (y + y0) * w + (x + x0);
+          if (labels[p] === o.index && stk[p]) lab[y * cw + x] = ri;
+        }
+      }
+    }
     let paths;
     if (curveSmooth) {
       // naik resolusi: target sisi panjang ~1800 px, 2-3x, total <= 4 juta piksel
@@ -1544,7 +1581,8 @@ export function traceImageData(imgd, opts = {}) {
         }
         if (n > 20) bgAvg = bgc.map((v) => v / n);
       }
-      if (bgAvg && !(CLX & 16)) unmixOuter(lab, cw, ch, pal, { data, w, x0, y0 }, bgAvg);
+      // stiker: pinggiran krem nyaris sewarna latar, unmixOuter akan menghapusnya; siluetnya sudah mulus dari stickerEdge
+      if (bgAvg && !(CLX & 16) && !stk) unmixOuter(lab, cw, ch, pal, { data, w, x0, y0 }, bgAvg);
       // bintik dibuang dengan ambang yang ikut ukuran objek (objek besar punya bintik antialias lebih besar)
       let objPx = 0;
       for (let p = 0; p < lab.length; p++) if (lab[p] >= 0) objPx++;
@@ -1566,7 +1604,7 @@ export function traceImageData(imgd, opts = {}) {
         }
       }
       // garis rata mengubah batas garis dengan sengaja; refineLabels (warna sumber) akan mengembalikannya, jadi dimatikan
-      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine && !lined ? { data, w, x0, y0, bgLab: bgAvg && opts.edgeSubpx !== false ? toLab(bgAvg) : null } : null);
+      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine && !lined ? { data, w, x0, y0, bgLab: bgAvg && opts.edgeSubpx !== false && !stk ? toLab(bgAvg) : null } : null);
       const defs = tp.filter((c) => c.grad).map((c) => c.grad.def);
       if (defs.length) paths = [`<defs>${defs.join('')}</defs>`, ...paths];
     } else {
@@ -1833,4 +1871,133 @@ export function meanAbsDiff(a, b) {
     }
   }
   return cnt ? sum / cnt / 255 : 0;
+}
+
+// ---------- tepi stiker ----------
+// Stiker = gambar bergaris tepi gelap + pinggiran krem tipis + bayangan jatuh, di latar krem. Pinggirannya nyaris sewarna
+// latar, jadi banjir latar memakan pinggiran di sisi terang dan berhenti di bayangan pada sisi gelap: siluet compang-camping
+// + bercak abu (uji Thanksgiving: kalkun, pai, cornucopia). Perbaikan: inti = semua yang tertutup garis tepi gelap (lubang
+// diisi), lebar pinggiran d = jarak dari inti sampai profil terang mulai turun ke bayangan, lalu siluet = inti dilebarkan d
+// (jarak Euclid, jadi mulus). Bayangan di luar d (abu rendah kroma, lebih gelap dari latar) dibuang; bidang berwarna di
+// luar d tidak disentuh. Hanya dipakai bila pola pinggiran terang -> bayangan memang ada.
+function edt2(f, w, h) {
+  // jarak Euclid kuadrat ke piksel f = 1 terdekat (Felzenszwalb-Huttenlocher)
+  const INF = 1e20;
+  const out = new Float32Array(w * h);
+  const n = Math.max(w, h);
+  const g = new Float64Array(n), d = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
+  const pass = (len, get, set) => {
+    for (let q = 0; q < len; q++) g[q] = get(q);
+    let k = 0; v[0] = 0; z[0] = -INF; z[1] = INF;
+    for (let q = 1; q < len; q++) {
+      let s;
+      for (;;) {
+        s = ((g[q] + q * q) - (g[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+        if (s <= z[k]) { k--; if (k < 0) { k = 0; break; } } else break;
+      }
+      if (k === 0 && s <= z[0]) { v[0] = q; z[0] = -INF; z[1] = INF; continue; }
+      k++; v[k] = q; z[k] = s; z[k + 1] = INF;
+    }
+    k = 0;
+    for (let q = 0; q < len; q++) { while (z[k + 1] < q) k++; d[q] = (q - v[k]) * (q - v[k]) + g[v[k]]; }
+    for (let q = 0; q < len; q++) set(q, d[q]);
+  };
+  const tmp = new Float32Array(w * h);
+  for (let x = 0; x < w; x++) pass(h, (y) => (f[y * w + x] ? 0 : INF), (y, val) => { tmp[y * w + x] = val; });
+  for (let y = 0; y < h; y++) pass(w, (x) => tmp[y * w + x], (x, val) => { out[y * w + x] = val; });
+  return out;
+}
+
+export function stickerEdge(imgd, mask) {
+  const { width: w, height: h, data } = imgd;
+  const N = w * h;
+  const lum = (i) => 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+  const chroma = (i) => Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+  const ls = [], cs = [];
+  for (let p = 0; p < N; p += 7) if (mask[p]) { ls.push(lum(p * 4)); cs.push(chroma(p * 4)); }
+  if (ls.length < 100) return null;
+  ls.sort((a, b) => a - b); cs.sort((a, b) => a - b);
+  const bgL = ls[ls.length >> 1], bgC = cs[cs.length >> 1];
+  if (bgL < 150) return null; // hanya latar terang
+  // inti: garis tepi gelap / warna kuat, lalu lubangnya diisi (bidang krem di dalam garis: tulang, krim, piring)
+  const core = new Uint8Array(N);
+  for (let p = 0; p < N; p++) {
+    if (mask[p]) continue;
+    const i = p * 4;
+    // garis tepi gelap / warna kuat. Garis cokelat-abu di sisi terang kalkun (120,95,80) harus masuk; bagian bayangan
+    // jatuh yang sama gelapnya (pai, lum ~130) terpisah dari garis oleh pinggiran krem dan dibuang lewat ukuran komponen.
+    if (lum(i) < bgL - 100 || chroma(i) > bgC + 28) core[p] = 1;
+  }
+  {
+    // komponen inti kecil yang terpisah (potongan bayangan gelap di luar pinggiran) dibuang
+    const seen = new Uint8Array(N), stk = new Int32Array(N), comps = [];
+    let big = 0;
+    for (let s0 = 0; s0 < N; s0++) {
+      if (!core[s0] || seen[s0]) continue;
+      const mem = [];
+      let t = 0; stk[t++] = s0; seen[s0] = 1;
+      while (t) {
+        const p = stk[--t]; mem.push(p);
+        const x = p % w, y = (p / w) | 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const q = yy * w + xx;
+          if (core[q] && !seen[q]) { seen[q] = 1; stk[t++] = q; }
+        }
+      }
+      comps.push(mem); big = Math.max(big, mem.length);
+    }
+    const minKeep = Math.min(400, big * 0.002);
+    for (const m of comps) if (m.length < minKeep) for (const p of m) core[p] = 0;
+  }
+  const out = new Uint8Array(N);
+  const st = new Int32Array(N);
+  let sp = 0;
+  const seed = (p) => { if (!core[p] && !out[p]) { out[p] = 1; st[sp++] = p; } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  while (sp) {
+    const p = st[--sp], x = p % w;
+    if (x > 0) seed(p - 1); if (x < w - 1) seed(p + 1); if (p >= w) seed(p - w); if (p < N - w) seed(p + w);
+  }
+  for (let p = 0; p < N; p++) if (!out[p]) core[p] = 1;
+  const D2 = edt2(core, w, h);
+  // profil per jarak dari inti: bagian terang (lum >= latar - 12) per pita 1 px
+  const long = Math.max(w, h);
+  const K = Math.max(8, Math.round(long / 50));
+  const tot = new Float64Array(K + 1), bright = new Float64Array(K + 1);
+  for (let p = 0; p < N; p++) {
+    if (core[p]) continue;
+    const dd = Math.sqrt(D2[p]);
+    if (dd > K + 0.5) continue;
+    const k = Math.min(K, Math.max(1, Math.round(dd)));
+    tot[k]++;
+    if (lum(p * 4) >= bgL - 30) bright[k]++;
+  }
+  const frac = (k) => (tot[k] ? bright[k] / tot[k] : 1);
+  // Profil "tidak gelap" (lum >= latar - 30): pita 1 = antialias garis tepi, lalu naik di pinggiran krem, turun lagi di
+  // bayangan, lalu naik ke 1 di latar. d = puncak awal (lebar pinggiran). Stiker garpu/kalkun: 0,32 / 0,46 / 0,42 / 0,37 ...
+  const prof = Array.from({ length: K }, (_, k) => +frac(k + 1).toFixed(2));
+  const early = Math.max(3, Math.round(K / 4));
+  // puncak lokal pertama (bukan maksimum jendela: setelah bayangan profil naik lagi perlahan ke latar)
+  let d = 1;
+  while (d < early && frac(d + 1) > frac(d) + 0.005) d++;
+  let dip = 1, after = 0;
+  for (let k = d + 1; k <= K; k++) { dip = Math.min(dip, frac(k)); after = Math.max(after, frac(k)); }
+  // perlu: ada bayangan (turun setelah puncak), bayangan berakhir (kembali ke latar), puncak bukan di ujung jendela awal
+  if (d >= early || frac(d) - dip < 0.04 || after < 0.93) return { applied: false, prof };
+  const d2 = (d + 0.5) * (d + 0.5), reach2 = (K + 0.5) * (K + 0.5);
+  let added = 0, removed = 0;
+  const rim = new Uint8Array(N);
+  for (let p = 0; p < N; p++) {
+    if (core[p]) { if (mask[p]) { mask[p] = 0; added++; } continue; }
+    const v = D2[p];
+    if (v <= d2) { rim[p] = 1; if (mask[p]) { mask[p] = 0; added++; } continue; }
+    if (v > reach2 || mask[p]) continue;
+    // di luar pinggiran: hanya bayangan (abu/krem rendah kroma, tidak lebih terang dari latar) yang dibuang
+    const i = p * 4;
+    if (chroma(i) <= bgC + 18 && lum(i) <= bgL + 4 && lum(i) >= bgL - 120) { mask[p] = 1; removed++; }
+  }
+  return { applied: true, width: d, added, removed, prof, rim };
 }
