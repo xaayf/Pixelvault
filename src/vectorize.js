@@ -49,6 +49,7 @@ function rgb2lab(r, g, b, out) {
   out[1] = 500 * (fx - fy);
   out[2] = 200 * (fy - fz);
 }
+const toLab = (c) => { const o = [0, 0, 0]; rgb2lab(Math.round(c[0]), Math.round(c[1]), Math.round(c[2]), o); return o; };
 function lab2rgb(L, a, b) {
   const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
   const inv = (t) => (t ** 3 > 0.008856 ? t ** 3 : (t - 16 / 116) / 7.787);
@@ -602,6 +603,72 @@ function quantize(data, labels, flat, w, h, pal, passes) {
   return cur;
 }
 
+// ---------- satukan corak satu warna yang bergradasi ----------
+// Garis emas metalik (gelap di satu sisi, terang di sisi lain) dipecah k-means jadi 2-3 corak emas dengan selisih > MERGE_DE.
+// Batas antarcorak itu berjalan di dalam garis tipis dan berkelok mengikuti gradasi, sehingga hasil trace tampak bergerigi
+// dan bercuil (uji garpu art-deco). Dua warna palet disatukan bila: warnanya sekeluarga (selisih a*b* kecil, beda terang
+// saja), dan batas bersamanya di gambar asli sebagian besar lembut (piksel bertetangga nyaris sama = gradasi, bukan tepi).
+// Bayangan kartun (cel shading) punya batas tajam sehingga tetap terpisah.
+const SHADE_AB = 8, SHADE_L = 22, SHADE_SOFT = 0.1;
+export function mergeShades(data, labels, idx, w, h, pal) {
+  const K = pal.length;
+  if (K < 2) return { pal, idx, merged: 0 };
+  const cnt = new Float64Array(K * K), soft = new Float64Array(K * K);
+  const la = [0, 0, 0], lb = [0, 0, 0];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x, a = idx[p];
+      if (a < 0 || !labels[p]) continue;
+      for (const q of [x < w - 1 ? p + 1 : -1, y < h - 1 ? p + w : -1]) {
+        if (q < 0) continue;
+        const b = idx[q];
+        if (b < 0 || b === a || !labels[q]) continue;
+        const k = a < b ? a * K + b : b * K + a;
+        cnt[k]++;
+        const i = p * 4, j = q * 4;
+        rgb2lab(data[i], data[i + 1], data[i + 2], la); rgb2lab(data[j], data[j + 1], data[j + 2], lb);
+        if (Math.hypot(la[0] - lb[0], la[1] - lb[1], la[2] - lb[2]) < BAND_DE) soft[k]++;
+      }
+    }
+  }
+  const area = new Float64Array(K);
+  for (let p = 0; p < idx.length; p++) if (idx[p] >= 0 && labels[p]) area[idx[p]]++;
+  const par = Array.from({ length: K }, (_, i) => i);
+  const find = (i) => { while (par[i] !== i) i = par[i] = par[par[i]]; return i; };
+  let merged = 0;
+  for (let a = 0; a < K; a++) {
+    for (let b = a + 1; b < K; b++) {
+      const k = a * K + b;
+      if (cnt[k] < 50 || soft[k] / cnt[k] < SHADE_SOFT) continue;
+      const A = pal[a].lab, B = pal[b].lab;
+      if (Math.abs(A[0] - B[0]) > SHADE_L || Math.hypot(A[1] - B[1], A[2] - B[2]) > SHADE_AB) continue;
+      // warna nyaris tak berwarna (abu/putih/hitam): beda terang di situ biasanya memang bidang berbeda
+      if (Math.hypot(A[1], A[2]) < 12 && Math.hypot(B[1], B[2]) < 12) continue;
+      const ra = find(a), rb = find(b);
+      if (ra !== rb) { par[rb] = ra; merged++; }
+    }
+  }
+  if (!merged) return { pal, idx, merged: 0 };
+  // warna baru = rata-rata Lab berbobot luas tiap anggota kelompok
+  const roots = [], map = new Int16Array(K);
+  for (let c = 0; c < K; c++) { const r = find(c); if (!roots.includes(r)) roots.push(r); }
+  const npal = roots.map((r) => {
+    const acc = [0, 0, 0]; let n = 0;
+    for (let c = 0; c < K; c++) if (find(c) === r) { const wt = area[c] || 1; acc[0] += pal[c].lab[0] * wt; acc[1] += pal[c].lab[1] * wt; acc[2] += pal[c].lab[2] * wt; n += wt; }
+    const L = acc.map((v) => v / n);
+    const [rr, gg, bb] = lab2rgb(L[0], L[1], L[2]);
+    return { r: rr, g: gg, b: bb, a: 255, lab: L, n };
+  });
+  for (let c = 0; c < K; c++) map[c] = roots.indexOf(find(c));
+  // urutan palet tetap: warna terluas dulu (warna pertama dipakai sebagai warna dasar tumpukan)
+  const order = npal.map((_, i) => i).sort((x, y) => npal[y].n - npal[x].n);
+  const inv = new Int16Array(order.length);
+  order.forEach((o, i) => { inv[o] = i; });
+  const out = new Int16Array(idx.length);
+  for (let p = 0; p < idx.length; p++) out[p] = idx[p] < 0 ? idx[p] : inv[map[idx[p]]];
+  return { pal: order.map((o) => { const { n, ...c } = npal[o]; return c; }), idx: out, merged };
+}
+
 // ---------- SVG ----------
 const PATH_RE = /<path\b[^>]*\/>/g;
 
@@ -818,22 +885,52 @@ function nearestUp(lab, cw, ch, f) {
 // kandidat label = label empat piksel penyangga interpolasi. Satu kandidat -> itu; beberapa -> proyeksikan ke ruas antar-
 // pasangan kandidat dan ambil sisi t<0.5. Hasilnya batas antarwarna jatuh tepat di titik tengah antialias (akurasi sub-piksel),
 // jadi garis tipis tidak melebar dan lingkaran tidak berlekuk oleh derau label 1 piksel.
-function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
+function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0, bgLab = null, local = true }) {
+  const useLocal = local;
   const W = cw * f, H = ch * f;
   const L3 = new Float32Array(cw * ch * 3);
   const tmp = [0, 0, 0];
+  // Latar ikut jadi kandidat (label K) bila warnanya diketahui: siluet luar lalu jatuh di titik tengah antialias
+  // (sub-piksel), bukan tangga piksel topeng latar. Tanpa ini garis emas terang di latar putih tampak bergelombang.
+  const K = pal.length, BG = bgLab ? K : -1;
   for (let y = 0; y < ch; y++) {
     for (let x = 0; x < cw; x++) {
       const p = y * cw + x;
-      if (lab[p] < 0) continue;
+      if (lab[p] < 0 && !bgLab) continue;
       const i = ((y + y0) * w + (x + x0)) * 4;
       rgb2lab(data[i], data[i + 1], data[i + 2], tmp);
       L3[p * 3] = tmp[0]; L3[p * 3 + 1] = tmp[1]; L3[p * 3 + 2] = tmp[2];
     }
   }
   const up = new Int16Array(W * H);
-  // warna pembanding: warna palet, atau warna gradien di titik itu untuk lapisan bergradasi
-  const colAt = (c, fx, fy) => (pal[c].grad ? pal[c].grad.labAt(fx, fy) : pal[c].lab);
+  // Warna pembanding lokal: rata-rata piksel inti (4 tetangga selabel) label itu di jendela 7x7 sekitar titik. Garis emas
+  // metalik gelap di satu sisi dan terang di sisi lain; memakai rata-rata palet menggeser batas hijau-emas mengikuti
+  // gradasi sehingga tepinya berkelok. Bila tidak ada piksel inti di dekatnya, pakai warna palet / gradien.
+  const lab4 = (p) => (lab[p] < 0 ? BG : lab[p]);
+  const core = new Uint8Array(cw * ch);
+  for (let y = 1; y < ch - 1; y++) {
+    for (let x = 1; x < cw - 1; x++) {
+      const p = y * cw + x, v = lab4(p);
+      if (v < 0) continue;
+      if (lab4(p - 1) === v && lab4(p + 1) === v && lab4(p - cw) === v && lab4(p + cw) === v) core[p] = 1;
+    }
+  }
+  const loc = [0, 0, 0];
+  const localCol = (c, cx, cy) => {
+    let n = 0; loc[0] = 0; loc[1] = 0; loc[2] = 0;
+    for (let yy = Math.max(1, cy - 3); yy <= Math.min(ch - 2, cy + 3); yy++) {
+      for (let xx = Math.max(1, cx - 3); xx <= Math.min(cw - 2, cx + 3); xx++) {
+        const p = yy * cw + xx;
+        if (!core[p] || lab4(p) !== c) continue;
+        loc[0] += L3[p * 3]; loc[1] += L3[p * 3 + 1]; loc[2] += L3[p * 3 + 2]; n++;
+      }
+    }
+    if (n < 2) return null;
+    loc[0] /= n; loc[1] /= n; loc[2] /= n;
+    return loc;
+  };
+  const lc = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  const colAt0 = (c, fx, fy) => (c === BG ? bgLab : pal[c].grad ? pal[c].grad.labAt(fx, fy) : pal[c].lab);
   const cand = [0, 0, 0, 0];
   const wt = [0, 0, 0, 0];
   const pidx = [0, 0, 0, 0];
@@ -845,14 +942,15 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
       const fx = (x + 0.5) / f - 0.5;
       const x0i = Math.floor(fx), tx = fx - x0i;
       const nx = Math.min(cw - 1, Math.max(0, Math.round(fx)));
-      const base = lab[nearY * cw + nx];
-      if (base < 0) { up[y * W + x] = -1; continue; }
+      const b0 = lab[nearY * cw + nx];
+      if (b0 < 0 && !bgLab) { up[y * W + x] = -1; continue; }
+      const base = b0 < 0 ? BG : b0;
       let nc = 0, sw = 0, L = 0, A = 0, B = 0;
       for (let q = 0; q < 4; q++) {
         const xx = Math.min(cw - 1, Math.max(0, x0i + (q & 1)));
         const yy = Math.min(ch - 1, Math.max(0, y0i + (q >> 1)));
         const p = yy * cw + xx;
-        const v = lab[p];
+        const v = lab[p] < 0 ? BG : lab[p];
         if (v < 0) continue;
         const wgt = (q & 1 ? tx : 1 - tx) * (q >> 1 ? ty : 1 - ty);
         L += L3[p * 3] * wgt; A += L3[p * 3 + 1] * wgt; B += L3[p * 3 + 2] * wgt; sw += wgt;
@@ -860,18 +958,24 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
         for (let u = 0; u < nc; u++) if (cand[u] === v) { seen = true; break; }
         if (!seen) cand[nc++] = v;
       }
-      if (nc <= 1 || sw <= 0) { up[y * W + x] = nc === 1 ? cand[0] : base; continue; }
+      if (nc <= 1 || sw <= 0) { const v = nc === 1 ? cand[0] : base; up[y * W + x] = v === BG ? -1 : v; continue; }
       L /= sw; A /= sw; B /= sw;
+      for (let u = 0; u < nc; u++) {
+        const g = useLocal && !(cand[u] !== BG && pal[cand[u]].grad) ? localCol(cand[u], nx, nearY) : null;
+        const src = g || colAt0(cand[u], fx, fy);
+        lc[u][0] = src[0]; lc[u][1] = src[1]; lc[u][2] = src[2];
+      }
+      const colAt = (cu) => lc[cu];
       let best = base, bd = Infinity;
       for (let u = 0; u < nc; u++) {
-        const qa = colAt(cand[u], fx, fy);
+        const qa = colAt(u);
         const d0 = (L - qa[0]) ** 2 + (A - qa[1]) ** 2 + (B - qa[2]) ** 2;
         if (d0 < bd) { bd = d0; best = cand[u]; }
       }
       for (let u = 0; u < nc; u++) {
-        const qa = colAt(cand[u], fx, fy);
+        const qa = colAt(u);
         for (let v = u + 1; v < nc; v++) {
-          const qb = colAt(cand[v], fx, fy);
+          const qb = colAt(v);
           const ex = qb[0] - qa[0], ey = qb[1] - qa[1], ez = qb[2] - qa[2];
           const len2 = ex * ex + ey * ey + ez * ez;
           if (len2 < 1) continue;
@@ -882,7 +986,7 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
           if (res + 1e-6 < bd * 0.6) { bd = res / 0.6; best = t < 0.5 ? cand[u] : cand[v]; }
         }
       }
-      up[y * W + x] = best;
+      up[y * W + x] = best === BG ? -1 : best;
     }
   }
   return up;
@@ -1385,7 +1489,10 @@ export function traceImageData(imgd, opts = {}) {
   const perObject = paletteScope === 'objek' && objects.length > 1;
   let gPal = perObject ? null : buildPalette(data, labels, K0, flat, mergeDE);
   if (gPal && !gPal.length) gPal = buildPalette(data, labels, K0, null, mergeDE);
-  const gIdx = perObject ? null : quantize(data, labels, flat, w, h, gPal, smooth);
+  let gIdx = perObject ? null : quantize(data, labels, flat, w, h, gPal, smooth);
+  // corak bergradasi disatukan, kecuali mode gradien (pita justru dibutuhkan untuk membangun linearGradient)
+  const shades = opts.mergeShades ?? !gradient;
+  if (gIdx && shades) ({ pal: gPal, idx: gIdx } = mergeShades(data, labels, gIdx, w, h, gPal));
 
   const margin = 2;
   const traced = objects.map((o) => {
@@ -1406,6 +1513,7 @@ export function traceImageData(imgd, opts = {}) {
       // objek tipis (teks kecil, garis) bisa tanpa piksel datar sama sekali: ambil palet dari semua pikselnya
       if (!pal.length) pal = buildPalette(cd, cl, K0, null, mergeDE);
       oidx = quantize(cd, cl, cf, cw, ch, pal, smooth);
+      if (shades) ({ pal, idx: oidx } = mergeShades(cd, cl, oidx, cw, ch, pal));
     }
     const tracerPal = pal.map((c) => ({ r: c.r, g: c.g, b: c.b, a: 255 }));
     tracerPal.push({ r: 0, g: 0, b: 0, a: 0 });
@@ -1426,15 +1534,17 @@ export function traceImageData(imgd, opts = {}) {
       while (f > 2 && cw * f * ch * f > 4e6) f--;
       const CLX = opts._clean ?? 7;
       smoothOuterRing(lab, cw, ch, pal.length);
-      if (removeBg && !(CLX & 16)) {
-        // warna latar = rata-rata piksel latar di bantalan kotak objek
+      // warna latar = rata-rata piksel latar di bantalan kotak objek
+      let bgAvg = null;
+      if (removeBg) {
         let n = 0; const bgc = [0, 0, 0];
         for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
           const p = (y + y0) * w + (x + x0);
           if (!labels[p] && bg.mask[p]) { bgc[0] += data[p * 4]; bgc[1] += data[p * 4 + 1]; bgc[2] += data[p * 4 + 2]; n++; }
         }
-        if (n > 20) unmixOuter(lab, cw, ch, pal, { data, w, x0, y0 }, bgc.map((v) => v / n));
+        if (n > 20) bgAvg = bgc.map((v) => v / n);
       }
+      if (bgAvg && !(CLX & 16)) unmixOuter(lab, cw, ch, pal, { data, w, x0, y0 }, bgAvg);
       // bintik dibuang dengan ambang yang ikut ukuran objek (objek besar punya bintik antialias lebih besar)
       let objPx = 0;
       for (let p = 0; p < lab.length; p++) if (lab[p] >= 0) objPx++;
@@ -1456,7 +1566,7 @@ export function traceImageData(imgd, opts = {}) {
         }
       }
       // garis rata mengubah batas garis dengan sengaja; refineLabels (warna sumber) akan mengembalikannya, jadi dimatikan
-      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine && !lined ? { data, w, x0, y0 } : null);
+      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine && !lined ? { data, w, x0, y0, bgLab: bgAvg && opts.edgeSubpx !== false ? toLab(bgAvg) : null } : null);
       const defs = tp.filter((c) => c.grad).map((c) => c.grad.def);
       if (defs.length) paths = [`<defs>${defs.join('')}</defs>`, ...paths];
     } else {
