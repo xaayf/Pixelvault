@@ -697,6 +697,198 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
   return up;
 }
 
+// ---------- pembersihan artefak (setelah kuantisasi, sebelum kontur) ----------
+// Komponen terhubung (4-arah) satu label. cb(members, label) untuk tiap komponen.
+function eachComponent(lab, cw, ch, cb) {
+  const seen = new Uint8Array(cw * ch);
+  const stack = new Int32Array(cw * ch);
+  for (let s = 0; s < lab.length; s++) {
+    if (seen[s] || lab[s] < 0) continue;
+    const L = lab[s];
+    const members = [];
+    let sp = 0;
+    stack[sp++] = s; seen[s] = 1;
+    while (sp > 0) {
+      const p = stack[--sp];
+      members.push(p);
+      const x = p % cw, y = (p / cw) | 0;
+      if (x > 0 && !seen[p - 1] && lab[p - 1] === L) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+      if (x < cw - 1 && !seen[p + 1] && lab[p + 1] === L) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+      if (y > 0 && !seen[p - cw] && lab[p - cw] === L) { seen[p - cw] = 1; stack[sp++] = p - cw; }
+      if (y < ch - 1 && !seen[p + cw] && lab[p + cw] === L) { seen[p + cw] = 1; stack[sp++] = p + cw; }
+    }
+    cb(members, L);
+  }
+}
+
+// (1) Bintik terang di tepi garis gelap: piksel antialias terang di antara garis hitam dan latar/isian yang jadi pulau warna
+// sendiri (bintik putih di sekitar keran/tetesan). Pulau kecil berwarna terang yang sebagian besar tetangganya garis gelap
+// dilebur ke garis; bila banyak menyentuh latar, dibuang jadi latar.
+function cleanLightSpecks(lab, cw, ch, pal, maxArea) {
+  const Lof = (c) => pal[c].lab[0];
+  eachComponent(lab, cw, ch, (mem, c) => {
+    if (mem.length > maxArea || Lof(c) < 70) return;
+    const cnt = new Map();
+    let tot = 0, bg = 0;
+    for (const p of mem) {
+      const x = p % cw, y = (p / cw) | 0;
+      for (const q of [x > 0 ? p - 1 : -2, x < cw - 1 ? p + 1 : -2, y > 0 ? p - cw : -2, y < ch - 1 ? p + cw : -2]) {
+        const v = q === -2 ? -1 : lab[q];
+        if (v === c) continue;
+        tot++;
+        if (v < 0) bg++; else cnt.set(v, (cnt.get(v) || 0) + 1);
+      }
+    }
+    if (!tot) return;
+    let dark = -1, dn = 0;
+    for (const [v, n] of cnt) if (Lof(v) < 35 && n > dn) { dn = n; dark = v; }
+    if (bg >= 0.3 * tot) { for (const p of mem) lab[p] = -1; return; }
+    if (dark >= 0 && dn >= 0.5 * tot) { for (const p of mem) lab[p] = dark; return; }
+    // bintik terang di atas bidang terang lain (putih di dinding krem): lebur ke bidang itu bila hampir dikelilinginya
+    let best = -1, bn = 0;
+    for (const [v, n] of cnt) if (n > bn) { bn = n; best = v; }
+    if (best >= 0 && bn >= 0.8 * tot && Lof(best) > 70 && mem.length <= maxArea / 2) for (const p of mem) lab[p] = best;
+  });
+}
+
+// (3) Sliver antialias di sambungan dua warna: jalur selebar 1 px warna ketiga yang warnanya berada di antara dua warna di
+// kiri-kanannya (atau atas-bawah), misalnya abu tipis di antara talang dan genteng. Piksel itu diberikan ke sisi terdekat.
+// Garis sungguhan (hitam di antara merah dan abu) warnanya tidak berada di antara keduanya, jadi tetap.
+function cleanSlivers(lab, cw, ch, pal) {
+  const out = new Int16Array(lab);
+  const between = (c, a, b) => {
+    const A = pal[a].lab, B = pal[b].lab, C = pal[c].lab;
+    const ex = B[0] - A[0], ey = B[1] - A[1], ez = B[2] - A[2];
+    const l2 = ex * ex + ey * ey + ez * ez;
+    if (l2 < 25) return -1;
+    const t = ((C[0] - A[0]) * ex + (C[1] - A[1]) * ey + (C[2] - A[2]) * ez) / l2;
+    if (t <= 0.05 || t >= 0.95) return -1;
+    const r = Math.hypot(C[0] - A[0] - t * ex, C[1] - A[1] - t * ey, C[2] - A[2] - t * ez);
+    return r < 15 ? t : -1;
+  };
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const p = y * cw + x, c = lab[p];
+      if (c < 0) continue;
+      for (const [sx, sy] of [[1, 0], [0, 1]]) {
+        let a = -1, b = -1, da = 0, db = 0;
+        for (let k = 1; k <= 2; k++) { const xx = x - sx * k, yy = y - sy * k; if (xx < 0 || yy < 0) break; const v = lab[yy * cw + xx]; if (v !== c) { a = v; da = k; break; } }
+        for (let k = 1; k <= 2; k++) { const xx = x + sx * k, yy = y + sy * k; if (xx >= cw || yy >= ch) break; const v = lab[yy * cw + xx]; if (v !== c) { b = v; db = k; break; } }
+        if (a < 0 || b < 0 || a === b || da + db - 1 > 1) continue;
+        // kedua sisi harus bidang lebar (>= 3 px berturut-turut): sliver sungguhan terjepit di antara dua bidang. Tepi
+        // goresan tipis (huruf I kecil, garis 1-2 px) diapit goresan tipis itu sendiri, jadi tidak disentuh.
+        let wide = true;
+        for (let k = 1; k <= 2 && wide; k++) {
+          const xa = x - sx * (da + k), ya = y - sy * (da + k), xb = x + sx * (db + k), yb = y + sy * (db + k);
+          if (xa < 0 || ya < 0 || lab[ya * cw + xa] !== a) wide = false;
+          else if (xb >= cw || yb >= ch || lab[yb * cw + xb] !== b) wide = false;
+        }
+        if (!wide) continue;
+        const t = between(c, a, b);
+        if (t < 0) continue;
+        out[p] = da < db ? a : db < da ? b : t < 0.5 ? a : b;
+        break;
+      }
+    }
+  }
+  lab.set(out);
+}
+
+// (4) Garis tepi rata (opsional): ketebalan garis kontur gelap diseragamkan. Setengah lebar lokal diambil dari jarak chamfer
+// di punggung garis (titik maksimum lokal), target = median. Garis dibangun ulang dari punggungnya dengan jari-jari
+// dijepit ke 0,85-1,2x target; bidang gelap pejal (rambut, ban) yang jauh lebih tebal dari target tidak diubah. Piksel garis
+// lama yang tidak tercakup lagi diberikan ke isian tetangganya.
+function uniformLines(lab, cw, ch, pal) {
+  const N = cw * ch;
+  const area = new Map();
+  let tot = 0;
+  for (let p = 0; p < N; p++) if (lab[p] >= 0) { area.set(lab[p], (area.get(lab[p]) || 0) + 1); tot++; }
+  let o = -1, ol = 1e9;
+  for (const [c, n] of area) if (pal[c].lab[0] < 30 && n >= 0.02 * tot && pal[c].lab[0] < ol) { ol = pal[c].lab[0]; o = c; }
+  if (o < 0) return false;
+  const INF = 1 << 28;
+  const D = new Int32Array(N);
+  for (let p = 0; p < N; p++) D[p] = lab[p] === o ? INF : 0;
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const p = y * cw + x; if (!D[p]) continue;
+    let m = D[p];
+    if (x > 0) m = Math.min(m, D[p - 1] + 3); else m = Math.min(m, 3);
+    if (y > 0) m = Math.min(m, D[p - cw] + 3); else m = Math.min(m, 3);
+    if (x > 0 && y > 0) m = Math.min(m, D[p - cw - 1] + 4);
+    if (x < cw - 1 && y > 0) m = Math.min(m, D[p - cw + 1] + 4);
+    D[p] = m;
+  }
+  for (let y = ch - 1; y >= 0; y--) for (let x = cw - 1; x >= 0; x--) {
+    const p = y * cw + x; if (!D[p]) continue;
+    let m = D[p];
+    if (x < cw - 1) m = Math.min(m, D[p + 1] + 3); else m = Math.min(m, 3);
+    if (y < ch - 1) m = Math.min(m, D[p + cw] + 3); else m = Math.min(m, 3);
+    if (x < cw - 1 && y < ch - 1) m = Math.min(m, D[p + cw + 1] + 4);
+    if (x > 0 && y < ch - 1) m = Math.min(m, D[p + cw - 1] + 4);
+    D[p] = m;
+  }
+  const ridge = [];
+  for (let y = 1; y < ch - 1; y++) for (let x = 1; x < cw - 1; x++) {
+    const p = y * cw + x, d = D[p];
+    if (!d) continue;
+    let mx = true;
+    for (const q of [p - 1, p + 1, p - cw, p + cw, p - cw - 1, p - cw + 1, p + cw - 1, p + cw + 1]) if (D[q] > d) { mx = false; break; }
+    if (mx) ridge.push(p);
+  }
+  if (ridge.length < 20) return false;
+  const hs = ridge.map((p) => D[p] / 3).sort((a, b) => a - b);
+  const t = hs[hs.length >> 1];
+  if (t < 1) return false;
+  const solid = 2.2 * t;
+  const keep = new Uint8Array(N);
+  // bidang pejal: piksel garis dalam jangkauan punggung tebal dipertahankan apa adanya
+  const stamp = (cx, cy, r, val) => {
+    const R = Math.ceil(r), r2 = r * r;
+    for (let dy = -R; dy <= R; dy++) {
+      const yy = cy + dy; if (yy < 0 || yy >= ch) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const xx = cx + dx; if (xx < 0 || xx >= cw || dx * dx + dy * dy > r2) continue;
+        keep[yy * cw + xx] |= val;
+      }
+    }
+  };
+  for (const p of ridge) {
+    const h = D[p] / 3, x = p % cw, y = (p / cw) | 0;
+    // detail jauh lebih tipis dari garis tepi (garis mulut, alis, lipatan) dibiarkan apa adanya: menebalkannya membuat
+    // gumpalan hitam di wajah kecil. Hanya garis tepi yang terlalu tebal dirampingkan dan yang agak tipis ditebalkan sedikit.
+    if (h > solid || h <= 1.2 * t) stamp(x, y, h + 0.5, 2);
+    else stamp(x, y, 1.2 * t + 0.5, 1);
+  }
+  const out = new Int16Array(lab);
+  for (let p = 0; p < N; p++) {
+    if (keep[p] & 2) continue; // area pejal: tidak diubah
+    if (keep[p] & 1) { if (lab[p] >= 0) out[p] = o; }
+    else if (lab[p] === o) out[p] = -2; // perlu diisi ulang dari tetangga
+  }
+  // isi ulang piksel garis yang dilepas dengan label tetangga bukan-garis (beberapa lintasan)
+  for (let pass = 0; pass < 12; pass++) {
+    let left = 0;
+    const nxt = new Int16Array(out);
+    for (let p = 0; p < N; p++) {
+      if (out[p] !== -2) continue;
+      const x = p % cw, y = (p / cw) | 0;
+      // utamakan isian terang (kulit, baju), baru isian gelap (rambut), baru latar
+      let v = -2, rank = 0;
+      for (const q of [x > 0 ? p - 1 : -1, x < cw - 1 ? p + 1 : -1, y > 0 ? p - cw : -1, y < ch - 1 ? p + cw : -1]) {
+        const u = q < 0 ? -1 : out[q];
+        const r = u >= 0 && u !== o ? (pal[u].lab[0] >= 35 ? 3 : 2) : u === -1 ? 1 : 0;
+        if (r > rank) { rank = r; v = u; }
+      }
+      if (v !== -2) nxt[p] = v; else left++;
+    }
+    out.set(nxt);
+    if (!left) break;
+  }
+  for (let p = 0; p < N; p++) if (out[p] === -2) out[p] = o;
+  lab.set(out);
+  return true;
+}
+
 // ---------- isi gradien ----------
 // Gradasi halus yang dikuantisasi jadi beberapa warna palet tampak sebagai pita bergaris. Di sini pita-pita itu disatukan
 // lagi: dua piksel bertetangga dengan label berbeda digabung bila warna sumbernya nyaris sama (batas pita tidak terlihat
@@ -965,7 +1157,7 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
 export function traceImageData(imgd, opts = {}) {
   const {
     colors = 14, detail = 'sedang', removeBg = true, bgTol = 8, shadow = true, ratio = 'asli', marginRel = 0.06,
-    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false, gradient = false
+    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false, gradient = false, lineUniform = false
   } = opts;
   const { width: w, height: h, data } = imgd;
   const lvl = DETAIL_LEVELS[detail] || DETAIL_LEVELS.sedang;
@@ -1033,7 +1225,16 @@ export function traceImageData(imgd, opts = {}) {
       let f = opts.upscale || Math.max(2, Math.min(3, Math.round(900 / Math.max(cw, ch))));
       while (f > 2 && cw * f * ch * f > 4e6) f--;
       smoothOuterRing(lab, cw, ch, pal.length);
-      despeckle(lab, cw, ch, pal.length, 8);
+      // bintik dibuang dengan ambang yang ikut ukuran objek (objek besar punya bintik antialias lebih besar)
+      let objPx = 0;
+      for (let p = 0; p < lab.length; p++) if (lab[p] >= 0) objPx++;
+      const CL = opts._clean ?? 7; // bit uji: 1 sliver, 2 bintik terang, 4 ambang bintik berskala
+      despeckle(lab, cw, ch, pal.length, CL & 4 ? Math.max(8, Math.min(60, Math.round(objPx * 0.00012))) : 8);
+      // mode gradien: batas pita sengaja dipertahankan untuk digabung; menggeser batasnya bisa menyambung bidang berbeda
+      if (CL & 1 && !gradient) cleanSlivers(lab, cw, ch, pal);
+      // bintik terang = sisa antialias di latar terang. Di latar gelap, potongan terang kecil adalah isi (huruf putih kecil).
+      if (CL & 2 && !(bg.info && bg.info.bgLum < 128)) cleanLightSpecks(lab, cw, ch, pal, Math.max(30, Math.round(objPx * 0.0004)));
+      const lined = lineUniform ? uniformLines(lab, cw, ch, pal) : false;
       let tl = lab, tp = pal;
       if (gradient) {
         const g = gradientLayers(lab, cw, ch, pal, { data, w, x0, y0 }, `gr${o.index}`);
@@ -1044,7 +1245,8 @@ export function traceImageData(imgd, opts = {}) {
           despeckle(tl, cw, ch, tp.length, 25, (b) => b >= 0 && !!tp[b].grad);
         }
       }
-      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine ? { data, w, x0, y0 } : null);
+      // garis rata mengubah batas garis dengan sengaja; refineLabels (warna sumber) akan mengembalikannya, jadi dimatikan
+      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine && !lined ? { data, w, x0, y0 } : null);
       const defs = tp.filter((c) => c.grad).map((c) => c.grad.def);
       if (defs.length) paths = [`<defs>${defs.join('')}</defs>`, ...paths];
     } else {

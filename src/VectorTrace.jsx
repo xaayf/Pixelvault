@@ -44,6 +44,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const [shadow, setShadow] = useState(true);
   const [holes, setHoles] = useState(false);
   const [gradient, setGradient] = useState(false);
+  const [lineUniform, setLineUniform] = useState(false);
   const [ratio, setRatio] = useState('asli');
   const [smoothness, setSmoothness] = useState('seimbang');
   const [edge, setEdge] = useState(1400);
@@ -145,7 +146,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
         worker.onmessage = (ev) => (ev.data.ok ? res(ev.data) : rej(new Error(ev.data.error)));
         worker.onerror = (ev) => rej(new Error(ev.message || 'Worker gagal'));
         const copy = src.data.buffer.slice(0);
-        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, gradient, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
+        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, gradient, lineUniform, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
       });
       worker.terminate();
       workerRef.current = null;
@@ -309,6 +310,10 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             <label className="text-[11px] space-y-1">
               <span className={sub}>Rasio kanvas SVG</span>
               <GlassSelect isDark={isDark} ariaLabel="Rasio kanvas SVG" value={ratio} onChange={setRatio} options={Object.entries(RATIOS).map(([k, v]) => ({ value: k, label: v.label }))} />
+            </label>
+            <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${smoothness === 'tangga' ? 'opacity-40' : ''}`}>
+              <input type="checkbox" checked={lineUniform} disabled={smoothness === 'tangga'} onChange={(e) => setLineUniform(e.target.checked)} className="w-5 h-5" />
+              <span>Garis tepi rata (rampingkan garis hitam yang menebal)</span>
             </label>
             <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${smoothness === 'tangga' ? 'opacity-40' : ''}`}>
               <input type="checkbox" checked={gradient} disabled={smoothness === 'tangga'} onChange={(e) => man(setGradient)(e.target.checked)} className="w-5 h-5" />

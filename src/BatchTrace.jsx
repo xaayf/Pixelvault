@@ -25,6 +25,7 @@ export default function BatchTrace({ isDark }) {
   const [ratio, setRatio] = useState('asli');
   const [removeBg, setRemoveBg] = useState(true);
   const [gradient, setGradient] = useState(false);
+  const [lineUniform, setLineUniform] = useState(false);
   const [maxColors, setMaxColors] = useState(DEFAULT_LIMITS.maxColors);
   const [running, setRunning] = useState(false);
   const stopRef = useRef(false);
@@ -75,7 +76,7 @@ export default function BatchTrace({ isDark }) {
         }
         if (stopRef.current) { patch(it.id, { status: 'batal' }); continue; }
         patch(it.id, { status: 'trace', settings, profile });
-        const out = await traceImg(img, { ...settings, ratio, limits }, workerRef);
+        const out = await traceImg(img, { ...settings, lineUniform, ratio, limits }, workerRef);
         const svgUrl = URL.createObjectURL(new Blob([out.svg], { type: 'image/svg+xml' }));
         patch(it.id, {
           status: 'selesai', svgUrl, svg: out.svg,
@@ -146,6 +147,10 @@ export default function BatchTrace({ isDark }) {
           <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${auto ? 'opacity-40' : ''}`}>
             <input type="checkbox" checked={gradient} disabled={auto || running} onChange={(e) => setGradient(e.target.checked)} className="w-5 h-5" />
             <span>Isi gradien</span>
+          </label>
+          <label className="text-[11px] flex items-center gap-2 min-h-[40px]">
+            <input type="checkbox" checked={lineUniform} disabled={running} onChange={(e) => setLineUniform(e.target.checked)} className="w-5 h-5" />
+            <span>Garis tepi rata</span>
           </label>
           <label className="text-[11px] space-y-1">
             <span className={sub}>Rasio kanvas SVG</span>
