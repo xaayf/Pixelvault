@@ -60,6 +60,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   // bidang yang ikut terbuang dikembalikan). Disimpan sebagai pecahan ukuran gambar kerja supaya tetap berlaku bila sisi kerja diganti.
   const [seeds, setSeeds] = useState([]);
   const [tapMode, setTapMode] = useState(false);
+  const [zoom, setZoom] = useState(1);
   const workerRef = useRef(null);
   const reqRef = useRef(0);
 
@@ -67,7 +68,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const name = (ownUrl ? ownName : baseName) || 'trace';
 
   useEffect(() => () => { workerRef.current?.terminate(); if (ownUrl) URL.revokeObjectURL(ownUrl); }, []); // eslint-disable-line
-  useEffect(() => { setResult(null); setError(''); setAuto(true); setSeeds([]); setTapMode(false); }, [srcUrl]);
+  useEffect(() => { setResult(null); setError(''); setAuto(true); setSeeds([]); setTapMode(false); setZoom(1); }, [srcUrl]);
   // Deteksi otomatis: ukur karakter gambar (sisi pendek 800 px) lalu isi pengaturan. Mengubah kontrol manual mematikan mode otomatis.
   const applySettings = (st) => {
     if (!st) return;
@@ -223,7 +224,10 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
     const sx = (ax * result.layout.W) / nw - result.layout.originX;
     const sy = (ay * result.layout.H) / nh - result.layout.originY;
     if (sx < 0 || sy < 0 || sx >= result.w || sy >= result.h) return;
-    const next = [...seeds, [sx / result.w, sy / result.h]];
+    // radius jepret ~14 pt layar (ujung jari), dalam pecahan sisi panjang gambar kerja
+    const pxPerPt = result.layout.W / nw / sc;
+    const r = (14 * pxPerPt) / Math.max(result.w, result.h);
+    const next = [...seeds, [sx / result.w, sy / result.h, r]];
     setSeeds(next);
     run(next);
   };
@@ -381,8 +385,8 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </div>
             <div className="space-y-1">
               <div className={`text-[10px] uppercase tracking-wider ${sub}`}>SVG hasil trace</div>
-              <div className="rounded-xl overflow-hidden border border-white/10 min-h-[120px]" style={CHECKER}>
-                {result ? <img src={result.svgUrl} alt="svg" onClick={onPreviewTap} className={`w-full max-h-[360px] object-contain ${tapMode ? 'cursor-crosshair' : ''}`} /> : <div className={`py-10 text-center text-xs ${sub}`}>Belum ada hasil</div>}
+              <div className={`rounded-xl border border-white/10 min-h-[120px] ${zoom > 1 ? 'overflow-auto max-h-[420px]' : 'overflow-hidden'}`} style={CHECKER}>
+                {result ? <img src={result.svgUrl} alt="svg" onClick={onPreviewTap} style={zoom > 1 ? { width: `${zoom * 100}%`, maxWidth: 'none' } : undefined} className={`${zoom > 1 ? 'block' : 'w-full max-h-[360px]'} object-contain ${tapMode ? 'cursor-crosshair' : ''}`} /> : <div className={`py-10 text-center text-xs ${sub}`}>Belum ada hasil</div>}
               </div>
               {result && removeBg && (
                 <div className="space-y-1.5 pt-1">
@@ -390,12 +394,13 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
                     <button onClick={() => setTapMode((v) => !v)} className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border ${tapMode ? 'bg-amber-500 text-slate-950 border-amber-400' : 'border-white/15'}`}>
                       <MousePointerClick className="w-3.5 h-3.5" /> {tapMode ? 'Mode ketuk aktif' : 'Ketuk untuk buang/kembalikan'}
                     </button>
+                    <button onClick={() => setZoom((z) => (z === 1 ? 2 : z === 2 ? 4 : 1))} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] font-semibold">Perbesar {zoom}x</button>
                     {seeds.length > 0 && <>
                       <button onClick={undoSeed} disabled={busy} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] flex items-center gap-1 disabled:opacity-50"><Undo2 className="w-3.5 h-3.5" /> Batal</button>
                       <button onClick={resetSeeds} disabled={busy} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] disabled:opacity-50">Reset ({seeds.length})</button>
                     </>}
                   </div>
-                  {tapMode && <p className={`text-[10px] ${sub}`}>Ketuk bidang putih yang seharusnya transparan (mis. sela di bawah bus) untuk membuangnya, atau ketuk area kosong yang ikut terbuang untuk mengembalikannya. Trace otomatis diulang. Garis tepi tidak bisa terhapus lewat ketukan.</p>}
+                  {tapMode && <p className={`text-[10px] ${sub}`}>Ketuk bidang putih yang seharusnya transparan (mis. sela di bawah bus) untuk membuangnya, atau ketuk area kosong yang ikut terbuang untuk mengembalikannya. Ketukan yang meleset ke garis/roda otomatis menempel ke sela putih terdekat. Untuk sela kecil, perbesar dulu (2x/4x) lalu geser. Garis tepi tidak bisa terhapus lewat ketukan.</p>}
                 </div>
               )}
             </div>

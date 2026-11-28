@@ -254,11 +254,29 @@ export function applySeeds(imgd, mask, seeds) {
   for (let p = 0; p < n; p += 7) if (mask[p]) { bgc[0] += data[p * 4]; bgc[1] += data[p * 4 + 1]; bgc[2] += data[p * 4 + 2]; bn++; }
   if (bn) { bgc[0] /= bn; bgc[1] /= bn; bgc[2] /= bn; }
   let done = 0;
-  for (const [fx, fy] of seeds || []) {
-    const sx = Math.max(0, Math.min(w - 1, Math.round(fx * w))), sy = Math.max(0, Math.min(h - 1, Math.round(fy * h)));
+  const nearBg = (q) => bn && Math.abs(data[q * 4] - bgc[0]) + Math.abs(data[q * 4 + 1] - bgc[1]) + Math.abs(data[q * 4 + 2] - bgc[2]) <= 60;
+  for (const [fx, fy, fr = 0] of seeds || []) {
+    let sx = Math.max(0, Math.min(w - 1, Math.round(fx * w))), sy = Math.max(0, Math.min(h - 1, Math.round(fy * h)));
+    // Ketukan jari meleset beberapa piksel: bila titiknya jatuh di objek yang tidak sewarna latar (garis/roda), cari piksel
+    // objek sewarna latar terdekat dalam radius r (pecahan sisi panjang, dari ukuran ujung jari di layar). Sela kecil di
+    // antara dua roda jadi bisa kena tanpa harus tepat.
+    const R = Math.round(fr * Math.max(w, h));
+    if (R > 0 && !mask[sy * w + sx] && !nearBg(sy * w + sx)) {
+      let best = -1, bd = Infinity;
+      for (let dy = -R; dy <= R; dy++) {
+        const yy = sy + dy; if (yy < 0 || yy >= h) continue;
+        for (let dx = -R; dx <= R; dx++) {
+          const xx = sx + dx, d = dx * dx + dy * dy;
+          if (xx < 0 || xx >= w || d > R * R || d >= bd) continue;
+          const q = yy * w + xx;
+          if (!mask[q] && nearBg(q)) { bd = d; best = q; }
+        }
+      }
+      if (best >= 0) { sx = best % w; sy = (best / w) | 0; }
+    }
     const s0 = sy * w + sx, st = mask[s0];
     const r0 = data[s0 * 4], g0 = data[s0 * 4 + 1], b0 = data[s0 * 4 + 2];
-    if (!st && (!bn || Math.abs(r0 - bgc[0]) + Math.abs(g0 - bgc[1]) + Math.abs(b0 - bgc[2]) > 60)) continue;
+    if (!st && !nearBg(s0)) continue;
     const mem = [];
     let sp = 0, border = false;
     mark[s0] = 1; stack[sp++] = s0;
