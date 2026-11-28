@@ -94,7 +94,7 @@ export default function SvgSplit({ isDark }) {
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
         <p className={`text-[11px] leading-relaxed ${sub}`}>
-          Masukkan SVG berisi banyak objek (bisa banyak berkas sekaligus). Objek dipisah menurut posisinya; kurva, warna, grup, dan gradasi asli tidak diubah. Hasil: satu SVG per objek, viewBox dirapatkan.
+          Pecah SVG berisi banyak objek jadi satu SVG per objek. Kurva dan warna tidak diubah.
         </p>
         <label className="shrink-0 min-h-[40px] px-3 rounded-xl border border-white/15 text-xs font-medium flex items-center gap-1.5 cursor-pointer">
           <UploadCloud className="w-3.5 h-3.5" /> Tambah SVG
@@ -119,7 +119,7 @@ export default function SvgSplit({ isDark }) {
           <input type="checkbox" checked={dropBg} onChange={(e) => setDropBg(e.target.checked)} className="w-5 h-5" />
           <span>Buang bidang latar penuh</span>
         </label>
-        <p className={`col-span-2 sm:col-span-4 text-[10px] ${sub}`}>Celah gabung: bagian yang jaraknya di bawah angka ini (persen sisi terpanjang) dianggap satu objek. Naikkan bila satu objek terpecah, turunkan bila dua objek menyatu. Objek dicari dari hasil render SVG, jadi latar putih hasil tracer lain tidak lagi menyatukan semuanya.</p>
+        <p className={`col-span-2 sm:col-span-4 text-[10px] ${sub}`}>Celah gabung: naikkan bila objek terpecah, turunkan bila dua objek menyatu.</p>
       </div>
 
       <button onClick={downloadZip} disabled={!total || busy} className="w-full min-h-[46px] rounded-xl bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50">

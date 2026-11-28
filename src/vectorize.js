@@ -704,11 +704,11 @@ export function analyzeSvg(svg, limits = DEFAULT_LIMITS) {
   const hasEffects = /<(?:filter|mask|clipPath|radialGradient)\b/i.test(svg) || /(?<![-\w])opacity="(?!1")/i.test(svg);
   const gradients = (svg.match(/<linearGradient\b/g) || []).length;
   const warnings = [];
-  if (hasRaster) warnings.push('SVG memuat gambar raster tertanam. Adobe menolak ini.');
-  if (hasEffects) warnings.push('SVG memuat efek (filter/mask/gradasi radial/transparansi). Sebaiknya hanya fill solid atau gradien linear.');
-  if (nodes > limits.maxNodes) warnings.push(`Jumlah titik ${nodes} melewati batas ${limits.maxNodes}. Kurangi detail atau jumlah warna agar mudah diedit.`);
-  if (fills.size > limits.maxColors) warnings.push(`Jumlah warna ${fills.size} melewati ${limits.maxColors}. Gaya datar biasanya cukup dengan sedikit warna.`);
-  if (paths.length === 0) warnings.push('Tidak ada path hasil trace. Coba naikkan toleransi latar atau tambah warna.');
+  if (hasRaster) warnings.push('Ada raster tertanam (ditolak Adobe).');
+  if (hasEffects) warnings.push('Ada efek (filter/mask/transparansi).');
+  if (nodes > limits.maxNodes) warnings.push(`${nodes} titik, lewat batas ${limits.maxNodes}.`);
+  if (fills.size > limits.maxColors) warnings.push(`${fills.size} warna, lewat batas ${limits.maxColors}.`);
+  if (paths.length === 0) warnings.push('Tidak ada path. Naikkan toleransi latar.');
   return { paths: paths.length, nodes, colors: fills.size, gradients, bytes, hasRaster, hasEffects, warnings };
 }
 
@@ -1065,6 +1065,71 @@ function cleanLightSpecks(lab, cw, ch, pal, maxArea) {
 // (3) Sliver antialias di sambungan dua warna: jalur selebar 1 px warna ketiga yang warnanya berada di antara dua warna di
 // kiri-kanannya (atau atas-bawah), misalnya abu tipis di antara talang dan genteng. Piksel itu diberikan ke sisi terdekat.
 // Garis sungguhan (hitam di antara merah dan abu) warnanya tidak berada di antara keduanya, jadi tetap.
+// Kilap tipis: AI sering memberi garis sorot tipis (kuning muda di tepi muka kubus, sorot di strip kanopi). Setelah
+// kuantisasi jadi pita sempit bertepi berkelok yang mencolok di zoom. Komponen yang setengah-lebar maksimalnya <= maxHalf
+// dan warnanya sekeluarga dengan bidang yang paling banyak menempelinya (beda terang, kroma mirip) dilebur ke bidang itu.
+// Garis tepi gelap dan latar tidak dihitung sebagai tetangga. Garis tipis berwarna lain (sinar emas di hijau) tidak kena.
+function cleanHighlights(lab, cw, ch, pal, maxHalf, bgLab = null) {
+  const N = cw * ch;
+  // jarak chamfer ke piksel berlabel lain
+  const D = new Float32Array(N).fill(1e9);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const p = y * cw + x, c = lab[p];
+    if (c < 0) continue;
+    if ((x > 0 && lab[p - 1] !== c) || (x < cw - 1 && lab[p + 1] !== c) || (y > 0 && lab[p - cw] !== c) || (y < ch - 1 && lab[p + cw] !== c)) D[p] = 1;
+  }
+  const s2 = Math.SQRT2;
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const p = y * cw + x; let v = D[p];
+    if (x > 0 && lab[p - 1] === lab[p]) v = Math.min(v, D[p - 1] + 1);
+    if (y > 0 && lab[p - cw] === lab[p]) { v = Math.min(v, D[p - cw] + 1); if (x > 0 && lab[p - cw - 1] === lab[p]) v = Math.min(v, D[p - cw - 1] + s2); if (x < cw - 1 && lab[p - cw + 1] === lab[p]) v = Math.min(v, D[p - cw + 1] + s2); }
+    D[p] = v;
+  }
+  for (let y = ch - 1; y >= 0; y--) for (let x = cw - 1; x >= 0; x--) {
+    const p = y * cw + x; let v = D[p];
+    if (x < cw - 1 && lab[p + 1] === lab[p]) v = Math.min(v, D[p + 1] + 1);
+    if (y < ch - 1 && lab[p + cw] === lab[p]) { v = Math.min(v, D[p + cw] + 1); if (x < cw - 1 && lab[p + cw + 1] === lab[p]) v = Math.min(v, D[p + cw + 1] + s2); if (x > 0 && lab[p + cw - 1] === lab[p]) v = Math.min(v, D[p + cw - 1] + s2); }
+    D[p] = v;
+  }
+  let changed = 0;
+  eachComponent(lab, cw, ch, (mem, c) => {
+    if (c < 0 || mem.length < 6) return;
+    let mx = 0;
+    for (const p of mem) if (D[p] > mx) mx = D[p];
+    if (mx > maxHalf) return;
+    const cnt = new Map();
+    let nb = 0, nbg = 0;
+    for (const p of mem) {
+      const x = p % cw, y = (p / cw) | 0;
+      for (const q of [x > 0 ? p - 1 : -1, x < cw - 1 ? p + 1 : -1, y > 0 ? p - cw : -1, y < ch - 1 ? p + cw : -1]) {
+        if (q < 0) { nb++; nbg++; continue; }
+        const v = lab[q];
+        if (v === c) continue;
+        nb++;
+        if (v < 0) { nbg++; continue; }
+        if (pal[v].lab[0] < 35) continue;
+        cnt.set(v, (cnt.get(v) || 0) + 1);
+      }
+    }
+    // pita tipis sewarna latar yang menempel di luar garis tepi (halo antialias, kubus di latar abu) -> latar
+    if (bgLab && nbg >= 0.3 * nb) {
+      const A = pal[c].lab;
+      if (Math.hypot(A[0] - bgLab[0], A[1] - bgLab[1], A[2] - bgLab[2]) < 18) { for (const p of mem) lab[p] = -1; changed++; return; }
+    }
+    let best = -1, bn = 0, tot = 0;
+    for (const [v, n] of cnt) { tot += n; if (n > bn) { bn = n; best = v; } }
+    if (best < 0 || bn < 0.6 * tot) return;
+    const A = pal[c].lab, B = pal[best].lab;
+    const dab = Math.hypot(A[1] - B[1], A[2] - B[2]), dL = Math.abs(A[0] - B[0]);
+    const chroma = Math.max(Math.hypot(A[1], A[2]), Math.hypot(B[1], B[2]));
+    // sekeluarga: beda kroma kecil relatif terhadap kromanya (kuning muda vs kuning), beda terang sedang
+    if (dL > 25 || dab > Math.max(10, 0.3 * chroma)) return;
+    for (const p of mem) lab[p] = best;
+    changed++;
+  });
+  return changed;
+}
+
 function cleanSlivers(lab, cw, ch, pal) {
   const out = new Int16Array(lab);
   const between = (c, a, b) => {
@@ -1590,6 +1655,8 @@ export function traceImageData(imgd, opts = {}) {
       despeckle(lab, cw, ch, pal.length, CL & 4 ? Math.max(8, Math.min(60, Math.round(objPx * 0.00012))) : 8, null, CL & 8 ? null : pal);
       // mode gradien: batas pita sengaja dipertahankan untuk digabung; menggeser batasnya bisa menyambung bidang berbeda
       if (CL & 1 && !gradient) cleanSlivers(lab, cw, ch, pal);
+      // kilap tipis sekeluarga warna dilebur, halo tipis sewarna latar dibuang (setengah lebar <= ~sisi/300 px, min 2; sorot kanopi toko butuh 5 px di 1400)
+      if (!gradient && opts.cleanHighlights !== false) cleanHighlights(lab, cw, ch, pal, Math.max(2, Math.round(Math.max(w, h) / 300)), bgAvg && !stk ? toLab(bgAvg) : null);
       // bintik terang = sisa antialias di latar terang. Di latar gelap, potongan terang kecil adalah isi (huruf putih kecil).
       if (CL & 2 && !(bg.info && bg.info.bgLum < 128)) cleanLightSpecks(lab, cw, ch, pal, Math.max(30, Math.round(objPx * 0.0004)));
       const lined = lineUniform ? uniformLines(lab, cw, ch, pal) : false;
@@ -1655,10 +1722,10 @@ export function traceImageData(imgd, opts = {}) {
   const stats = analyzeSvg(svg, limits);
   if (perObject) {
     // Batas warna berlaku per file yang diunggah; tiap objek sudah dicek sendiri. Gabungan memang memuat semua palet.
-    stats.warnings = stats.warnings.filter((x) => !x.startsWith('Jumlah warna'));
-    if (objSvgs.some((ob) => ob.stats.colors > limits.maxColors)) stats.warnings.push(`Ada objek dengan warna melebihi ${limits.maxColors}. Turunkan jumlah warna.`);
+    stats.warnings = stats.warnings.filter((x) => !/ warna, lewat batas /.test(x));
+    if (objSvgs.some((ob) => ob.stats.colors > limits.maxColors)) stats.warnings.push(`Ada objek lewat ${limits.maxColors} warna.`);
   }
-  if (objects.length > 1 && removeBg && bg.ratio < 0.2) stats.warnings.push('Latar yang terbuang hanya ' + (bg.ratio * 100).toFixed(0) + '%. Naikkan toleransi latar bila masih ada sisa latar.');
+  if (objects.length > 1 && removeBg && bg.ratio < 0.2) stats.warnings.push('Latar terbuang hanya ' + (bg.ratio * 100).toFixed(0) + '%.');
 
   return {
     svg, stats, objects: objSvgs,
@@ -1736,7 +1803,9 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   const bg0 = detectBackground(sm, { tol: bgTol, shadow: true });
   // Latar gelap = lembar logo/presentasi: lubang sewarna latar (dalam huruf, kartu kosong) hampir selalu memang lubang.
   // Latar terang = stiker/clipart: isian putih di dalam gambar (baju, badan tas) biasanya memang putih, jadi tetap.
-  const holes = !!bg0.info && bg0.info.bgLum < 110;
+  // Latar abu sedang (#D0-#D9, sengaja diminta di prompt supaya isian putih bisa dibedakan dari latar): kantong sewarna
+  // latar di antara garis (sela kubus-piramida, lubang roda gigi) juga lubang. Latar putih/krem tetap tidak.
+  const holes = !!bg0.info && bg0.info.bgLum < 230;
   const bg = holes ? detectBackground(sm, { tol: bgTol, shadow: true, holes: true }) : bg0;
   const sep = separateObjects(bg.mask, w, h);
   let labels = sep.labels, objs = sep.objects;
@@ -1841,11 +1910,11 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   reasons.push(profile === 'ilustrasi-garis' ? `Ilustrasi bergaris tepi gelap (${(darkFrac * 100).toFixed(0)}% piksel garis kontur)` : profile === 'garis-tipis' ? `Goresan tipis dominan (${(thinFrac * 100).toFixed(0)}% piksel berada di goresan sempit)` : profile === 'gradasi' ? `Banyak gradasi (rata-rata selisih ke palet ${fitErr.toFixed(1)} dE, ${(badFrac * 100).toFixed(0)}% piksel menyimpang jauh)` : `Bentuk tebal dan warna datar (selisih ke palet ${fitErr.toFixed(1)} dE)`);
   reasons.push(`${natural} warna sungguhan setelah warna mirip digabung`);
   if (objs.length > 1) reasons.push(`${objs.length} objek terpisah`);
-  if (holes) reasons.push('latar gelap: lubang sewarna latar ikut dibuang');
+  if (holes) reasons.push('latar gelap/abu: lubang sewarna latar ikut dibuang');
   if (gradient) reasons.push(`gradasi halus terdeteksi (${(bandFrac * 100).toFixed(0)}% batas warna berupa pita): isi gradien`);
-  if (profile === 'gradasi') warnings.push('Gambar banyak gradasi/painterly; trace solid-fill akan tampak berbeda dari aslinya. Hasilnya mungkin kurang layak untuk Adobe Stock vector.');
-  if (natural > (limits.maxColors || 16)) warnings.push(`Warna sungguhan (${natural}) melebihi batas ${limits.maxColors}; sebagian digabung.`);
-  if (bg.ratio < 0.02) warnings.push('Latar polos tidak terdeteksi; seluruh gambar dianggap satu objek.');
+  if (profile === 'gradasi') warnings.push('Banyak gradasi: hasil trace akan beda dari aslinya.');
+  if (natural > (limits.maxColors || 16)) warnings.push(`${natural} warna, sebagian digabung ke ${limits.maxColors}.`);
+  if (bg.ratio < 0.02) warnings.push('Latar polos tidak terdeteksi.');
 
   return {
     profile,

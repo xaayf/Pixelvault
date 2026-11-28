@@ -159,19 +159,19 @@ export function adobeChecklist(result, { maxNodes, maxColors }) {
   const open = openSubpaths(result.svg);
   const spots = result.hotspots?.spots?.length ?? null;
   const auto = [
-    { id: 'fmt', ok: true, label: 'Format SVG (diterima Adobe bersama AI/EPS)' },
-    { id: 'raster', ok: !st.hasRaster, label: st.hasRaster ? 'Ada gambar raster tertanam' : 'Tanpa gambar raster tertanam' },
-    { id: 'fx', ok: !st.hasEffects, label: st.hasEffects ? 'Ada efek (filter/mask/transparansi/gradasi radial)' : 'Tanpa efek (filter/mask/transparansi)' },
-    { id: 'closed', ok: open === 0, label: open === 0 ? 'Semua path tertutup' : `${open} path belum tertutup` },
+    { id: 'fmt', ok: true, label: 'Format SVG' },
+    { id: 'raster', ok: !st.hasRaster, label: st.hasRaster ? 'Ada gambar raster tertanam' : 'Tanpa raster' },
+    { id: 'fx', ok: !st.hasEffects, label: st.hasEffects ? 'Ada efek (filter/mask/transparansi/gradasi radial)' : 'Tanpa efek' },
+    { id: 'closed', ok: open === 0, label: open === 0 ? 'Path tertutup' : `${open} path belum tertutup` },
     { id: 'nodes', ok: st.nodes <= maxNodes, label: `${st.nodes} titik (batas ${maxNodes})` },
     { id: 'colors', ok: objColorsOk, label: objColorsOk ? `Warna per objek <= ${maxColors}` : `Ada objek dengan warna > ${maxColors}` },
     { id: 'diff', ok: result.diff == null || result.diff <= 0.09, label: result.diff == null ? 'Selisih dari asli tidak terukur' : `Selisih dari asli ${(result.diff * 100).toFixed(1)}%` },
-    { id: 'spots', ok: spots === 0, warn: spots > 0, label: spots == null ? 'Bagian rawan tidak terukur' : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan, cek dari dekat` }
+    { id: 'spots', ok: spots === 0, warn: spots > 0, label: spots == null ? 'Bagian rawan tidak terukur' : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan` }
   ];
   const manual = [
-    { id: 'look', label: 'Sudah cek bagian rawan + mode Outline di zoom 8x' },
+    { id: 'look', label: 'Sudah dicek dari dekat (zoom 8x)' },
     { id: 'ai', label: 'Saat unggah: centang "Created using generative AI tools"' },
-    { id: 'meta', label: 'Judul & keyword tanpa nama merek, seniman, atau karakter' }
+    { id: 'meta', label: 'Judul & keyword tanpa merek/karakter' }
   ];
   return { auto, manual };
 }
@@ -244,19 +244,19 @@ export function analyzeForeignSvg(svg) {
 export function svgChecklist(st, { maxNodes, maxColors, hotspots = null, mismatch = false }) {
   const spots = hotspots ? hotspots.spots.length : null;
   const auto = [
-    { id: 'fmt', ok: true, label: 'Format SVG (diterima Adobe bersama AI/EPS)' },
-    { id: 'raster', ok: !st.hasRaster, label: st.hasRaster ? 'Ada gambar raster tertanam (Adobe menolak)' : 'Tanpa gambar raster tertanam' },
-    { id: 'fx', ok: !st.hasEffects, label: st.hasEffects ? 'Ada efek (filter/mask/clip/transparansi/gradasi radial)' : 'Tanpa efek (filter/mask/transparansi)' },
-    { id: 'text', ok: !st.hasText, label: st.hasText ? 'Ada teks hidup; ubah ke outline (Create Outlines)' : 'Tanpa teks hidup' },
-    { id: 'closed', ok: st.open === 0, label: st.open === 0 ? 'Semua bidang isi tertutup' : `${st.open} bidang isi belum tertutup` },
+    { id: 'fmt', ok: true, label: 'Format SVG' },
+    { id: 'raster', ok: !st.hasRaster, label: st.hasRaster ? 'Ada raster tertanam (ditolak Adobe)' : 'Tanpa raster' },
+    { id: 'fx', ok: !st.hasEffects, label: st.hasEffects ? 'Ada efek (filter/mask/clip/transparansi/gradasi radial)' : 'Tanpa efek' },
+    { id: 'text', ok: !st.hasText, label: st.hasText ? 'Ada teks hidup (ubah ke outline)' : 'Tanpa teks hidup' },
+    { id: 'closed', ok: st.open === 0, label: st.open === 0 ? 'Bidang tertutup' : `${st.open} bidang isi belum tertutup` },
     { id: 'nodes', ok: st.nodes <= maxNodes, label: `${st.nodes} titik (batas ${maxNodes})` },
     { id: 'colors', ok: st.colors <= maxColors, label: `${st.colors} warna (batas ${maxColors})` },
-    { id: 'spots', ok: spots === 0, label: spots == null ? (mismatch ? 'Bagian rawan: gambar asli tidak cocok dengan SVG ini' : 'Bagian rawan: unggah gambar asli (PNG/JPG) untuk mengecek') : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan, cek dari dekat` }
+    { id: 'spots', ok: spots === 0, label: spots == null ? (mismatch ? 'Bagian rawan: gambar asli tidak cocok' : 'Bagian rawan: perlu gambar asli') : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan` }
   ];
   const manual = [
-    { id: 'look', label: 'Sudah cek bagian rawan + mode Outline di zoom 8x' },
+    { id: 'look', label: 'Sudah dicek dari dekat (zoom 8x)' },
     { id: 'ai', label: 'Saat unggah: centang "Created using generative AI tools"' },
-    { id: 'meta', label: 'Judul & keyword tanpa nama merek, seniman, atau karakter' }
+    { id: 'meta', label: 'Judul & keyword tanpa merek/karakter' }
   ];
   return { auto, manual };
 }

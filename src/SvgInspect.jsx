@@ -204,7 +204,7 @@ export default function SvgInspect({ isDark }) {
         if (!m || m.iou < 0.6) {
           if (!dead) {
             setHotspots(null);
-            setRatioWarn(`SVG ini tidak cocok dengan objek mana pun di gambar asli (kecocokan ${m ? Math.round(m.iou * 100) : 0}%). Kemungkinan SVG berasal dari gambar lain. Bagian rawan tidak ditandai.`);
+            setRatioWarn(`Tidak cocok dengan gambar asli (${m ? Math.round(m.iou * 100) : 0}%). Kemungkinan dari gambar lain.`);
           }
           return;
         }
@@ -212,8 +212,8 @@ export default function SvgInspect({ isDark }) {
         const sc = (bs.w / bo.w + bs.h / bo.h) / 2;
         const which = bo.index === 0 ? 'seluruh gambar' : `objek ${bo.index} dari ${objs.length}`;
         const warn = m.iou < 0.75
-          ? `Dicocokkan ke ${which}, tapi kecocokannya rendah (${Math.round(m.iou * 100)}%). Kotak rawan bisa meleset.`
-          : objs.length > 1 ? `Dicocokkan ke ${which} di gambar asli (kecocokan ${Math.round(m.iou * 100)}%).` : '';
+          ? `Cocok ke ${which}, tapi hanya ${Math.round(m.iou * 100)}%. Kotak bisa meleset.`
+          : objs.length > 1 ? `Cocok ke ${which} (${Math.round(m.iou * 100)}%).` : '';
         const bctx = canvasOf(W, H);
         bctx.drawImage(octx.canvas, bs.x - bo.x * sc, bs.y - bo.y * sc, iw * sc, ih * sc);
         const b = bctx.getImageData(0, 0, W, H).data;
@@ -236,7 +236,7 @@ export default function SvgInspect({ isDark }) {
     if (!svgFile || !outline) return '';
     try { return outlineMarkup(svgFile.text, svgFile.stats.viewBox); } catch { return ''; }
   }, [svgFile, outline]);
-  const checklist = useMemo(() => (st ? svgChecklist(st, { maxNodes, maxColors, hotspots, mismatch: /^SVG ini tidak cocok/.test(ratioWarn) }) : null), [st, maxNodes, maxColors, hotspots, ratioWarn]);
+  const checklist = useMemo(() => (st ? svgChecklist(st, { maxNodes, maxColors, hotspots, mismatch: /^Tidak cocok/.test(ratioWarn) }) : null), [st, maxNodes, maxColors, hotspots, ratioWarn]);
   const focusSpot = (i) => { setShowSpots(true); setZoom(8); setFocus(i); };
   useEffect(() => {
     if (focus < 0 || !st || !spots[focus]) return undefined;
@@ -258,7 +258,7 @@ export default function SvgInspect({ isDark }) {
   return (
     <div className="space-y-4">
       <p className={`text-[11px] leading-relaxed ${sub}`}>
-        Cek SVG dari mana saja (hasil PixelVault, Illustrator Image Trace, vectorizer online) sebelum unggah ke Adobe Stock: mode Outline, zoom 8x, dan daftar periksa. Tambahkan gambar aslinya (PNG/JPG) supaya bagian rawan (cuilan, benjol, garis hilang) ikut ditandai.
+        Cek SVG dari tracer mana pun. Tambah gambar asli untuk menandai bagian rawan.
       </p>
       <div className="grid grid-cols-2 gap-2">
         <label className="min-h-[44px] px-3 rounded-xl border border-white/15 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer text-center">
@@ -319,12 +319,12 @@ export default function SvgInspect({ isDark }) {
                 ))}
               </div>
             )}
-            {ratioWarn && (/^Dicocokkan ke [^,]*\(kecocokan/.test(ratioWarn)
+            {ratioWarn && (/^Cocok ke [^,]*\(\d+%\)\.$/.test(ratioWarn)
               ? <p className="text-[11px] text-emerald-400 flex gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />{ratioWarn}</p>
               : <p className="text-[11px] text-amber-400 flex gap-1.5"><AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />{ratioWarn}</p>)}
-            {!srcFile && <p className={`text-[10px] ${sub}`}>Bagian rawan butuh gambar asli sebagai pembanding (gambar yang di-trace, latar polos). Boleh lembar utuh berisi banyak ikon: objek yang cocok dicari otomatis.</p>}
-            {spots.length > 0 && showSpots && <p className={`text-[10px] ${sub}`}>Kotak merah = tepi yang tidak ada di gambar asli (cuilan, benjol, batas warna di dalam garis) atau garis asli yang hilang/terpotong. Ketuk nomornya untuk zoom 8x. Gelombang halus di bawah ~2 px tidak tertangkap: cek dengan Outline.</p>}
-            {outline && <p className={`text-[10px] ${sub}`}>Outline: garis biru = path, titik merah = titik jangkar. Titik yang menumpuk rapat atau garis yang berkelok = bagian yang perlu dirapikan.</p>}
+            {!srcFile && <p className={`text-[10px] ${sub}`}>Gambar asli boleh lembar utuh; ikonnya dicari otomatis.</p>}
+            {spots.length > 0 && showSpots && <p className={`text-[10px] ${sub}`}>Kotak merah: tepi beda dari gambar asli. Ketuk nomor untuk zoom 8x.</p>}
+            {outline && <p className={`text-[10px] ${sub}`}>Biru = path, merah = titik jangkar.</p>}
           </div>
 
           <div className="flex flex-wrap gap-1.5">
@@ -370,7 +370,7 @@ export default function SvgInspect({ isDark }) {
                   <label className="space-y-1"><span className={sub}>Maks warna</span>
                     <input type="number" min={2} max={64} value={maxColors} onChange={(e) => setMaxColors(Math.max(2, +e.target.value || 2))} className={field} /></label>
                 </div>
-                <p className={`text-[10px] ${sub}`}>Batas titik dan warna hanya asumsi aman, bukan angka resmi Adobe.</p>
+                <p className={`text-[10px] ${sub}`}>Batas = asumsi, bukan angka resmi Adobe.</p>
               </div>
             );
           })()}

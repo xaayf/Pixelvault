@@ -219,7 +219,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const warnings = useMemo(() => {
     if (!result) return [];
     const w = [...result.stats.warnings];
-    if (result.diff != null && result.diff > 0.09) w.push(`Hasil menyimpang ${(result.diff * 100).toFixed(1)}% dari gambar asli. Naikkan jumlah warna atau detail.`);
+    if (result.diff != null && result.diff > 0.09) w.push(`Selisih ${(result.diff * 100).toFixed(1)}% dari asli.`);
     return w;
   }, [result]);
 
@@ -287,7 +287,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
       <div className="flex items-start justify-between gap-3">
         <div>
           <p className={`text-[11px] leading-relaxed ${sub}`}>
-            Untuk gambar datar warna solid (stiker/ilustrasi flat) di latar polos atau bergradasi lembut, satu objek atau banyak objek. Latar dan bayangan dibuang otomatis, tiap objek jadi SVG sendiri plus satu SVG gabungan. Gambar painterly atau penuh gradasi tidak cocok.
+            Gambar datar warna solid di latar polos. Hasil: SVG per objek + SVG gabungan.
           </p>
         </div>
         <label className="shrink-0 min-h-[40px] px-3 rounded-xl border border-white/15 text-xs font-medium flex items-center gap-1.5 cursor-pointer">
@@ -325,12 +325,11 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </div>
             {analysis?.settings && (
               <p className={`text-[11px] leading-relaxed ${sub}`}>
-                {auto ? 'Terdeteksi: ' : 'Saran otomatis: '}
+                {auto ? '' : 'Saran: '}
                 <span className={isDark ? 'text-slate-200' : 'text-slate-700'}>
-                  {analysis.settings.edge}px, {analysis.settings.colors} warna, kurva {SMOOTHNESS[analysis.settings.smoothness]?.label.split(' (')[0].toLowerCase()}, toleransi latar {analysis.settings.bgTol}
+                  {analysis.settings.edge}px · {analysis.settings.colors} warna · {SMOOTHNESS[analysis.settings.smoothness]?.label.split(' (')[0].toLowerCase()}
                 </span>
-                . {analysis.reasons.join('; ')}.
-                {!auto && ' Kamu sudah mengubah pengaturan manual.'}
+                {!auto && ' (manual)'}
               </p>
             )}
             {analysis?.warnings?.length > 0 && (
@@ -365,11 +364,11 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </label>
             <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${smoothness === 'tangga' ? 'opacity-40' : ''}`}>
               <input type="checkbox" checked={lineUniform} disabled={smoothness === 'tangga'} onChange={(e) => setLineUniform(e.target.checked)} className="w-5 h-5" />
-              <span>Garis tepi rata (rampingkan garis hitam yang menebal)</span>
+              <span>Garis tepi rata</span>
             </label>
             <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${smoothness === 'tangga' ? 'opacity-40' : ''}`}>
               <input type="checkbox" checked={gradient} disabled={smoothness === 'tangga'} onChange={(e) => man(setGradient)(e.target.checked)} className="w-5 h-5" />
-              <span>Isi gradien (gradasi halus, bukan pita)</span>
+              <span>Isi gradien</span>
             </label>
             <label className="text-[11px] flex items-center gap-2 min-h-[40px]">
               <input type="checkbox" checked={removeBg} onChange={(e) => man(setRemoveBg)(e.target.checked)} className="w-5 h-5" />
@@ -377,11 +376,11 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </label>
             <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${removeBg ? '' : 'opacity-40'}`}>
               <input type="checkbox" checked={shadow} disabled={!removeBg} onChange={(e) => man(setShadow)(e.target.checked)} className="w-5 h-5" />
-              <span>Buang bayangan lembut</span>
+              <span>Buang bayangan</span>
             </label>
             <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${removeBg ? '' : 'opacity-40'}`}>
               <input type="checkbox" checked={holes} disabled={!removeBg} onChange={(e) => man(setHoles)(e.target.checked)} className="w-5 h-5" />
-              <span>Buang lubang sewarna latar (dalam huruf/logo)</span>
+              <span>Buang lubang sewarna latar</span>
             </label>
             <label className={`text-[11px] space-y-1 ${removeBg ? '' : 'opacity-40'}`}>
               <span className={sub}>Toleransi latar: {bgTol}</span>
@@ -454,9 +453,9 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
                       ))}
                     </div>
                   )}
-                  {spots.length > 0 && showSpots && <p className={`text-[10px] ${sub}`}>Kotak merah = tepi yang tidak ada di gambar asli (cuilan, benjol, batas warna di dalam garis) atau garis asli yang hilang/terpotong. Ketuk nomornya untuk zoom 8x ke situ. Gelombang halus di bawah ~2 px tidak tertangkap: cek dengan Outline.</p>}
-                  {outline && <p className={`text-[10px] ${sub}`}>Outline: garis biru = path, titik merah = titik jangkar. Titik yang menumpuk rapat atau garis yang berkelok = bagian yang perlu dirapikan.</p>}
-                  {tapMode && <p className={`text-[10px] ${sub}`}>Ketuk bidang putih yang seharusnya transparan (mis. sela di bawah bus) untuk membuangnya, atau ketuk area kosong yang ikut terbuang untuk mengembalikannya. Ketukan yang meleset ke garis/roda otomatis menempel ke sela putih terdekat. Untuk sela kecil, perbesar dulu (2x/4x) lalu geser. Garis tepi tidak bisa terhapus lewat ketukan.</p>}
+                  {spots.length > 0 && showSpots && <p className={`text-[10px] ${sub}`}>Kotak merah: tepi beda dari gambar asli. Ketuk nomor untuk zoom 8x.</p>}
+                  {outline && <p className={`text-[10px] ${sub}`}>Biru = path, merah = titik jangkar.</p>}
+                  {tapMode && <p className={`text-[10px] ${sub}`}>Ketuk bidang putih untuk membuang, ketuk lagi untuk mengembalikan.</p>}
                 </div>
               )}
             </div>
@@ -478,7 +477,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
                   {warnings.map((w, i) => <li key={i} className="text-[11px] text-amber-400 flex gap-1.5"><AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />{w}</li>)}
                 </ul>
               ) : (
-                <p className="text-[11px] text-emerald-400 flex gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />Lolos pemeriksaan otomatis. Selesaikan daftar periksa di bawah sebelum unggah.</p>
+                <p className="text-[11px] text-emerald-400 flex gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />Lolos cek otomatis.</p>
               )}
               {checklist && (() => {
                 const manualDone = checklist.manual.filter((m) => checked[m.id]).length;
@@ -528,12 +527,6 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </div>
           )}
 
-          <div className={`rounded-xl border p-3 text-[11px] leading-relaxed space-y-1 ${isDark ? 'border-white/10 bg-slate-950/60' : 'border-slate-200 bg-slate-50'}`}>
-            <div className="font-semibold">Catatan Adobe Stock (Vector, konten AI)</div>
-            <div className={sub}>
-              Terima format AI/EPS/SVG (bukan ZIP/JPEG); SVG dari sini bisa langsung diunggah. Hasil AI harus dirapikan agar semudah diedit seperti vektor biasa. Wajib centang &quot;Created using generative AI tools&quot; saat unggah. Angka batas titik dan warna di atas hanya asumsi, bukan aturan resmi Adobe. Cek halaman syarat teknis vektor Adobe sebelum unggah massal, dan uji 5 file dulu.
-            </div>
-          </div>
         </>
       )}
     </div>

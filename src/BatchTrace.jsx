@@ -110,7 +110,7 @@ export default function BatchTrace({ isDark }) {
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
         <p className={`text-[11px] leading-relaxed ${sub}`}>
-          Pilih banyak PNG sekaligus. Diproses satu per satu; tiap berkas jadi satu folder di ZIP berisi SVG gabungan dan SVG per objek.
+          Banyak gambar sekaligus. Tiap berkas jadi satu folder di ZIP.
         </p>
         <label className="shrink-0 min-h-[40px] px-3 rounded-xl border border-white/15 text-xs font-medium flex items-center gap-1.5 cursor-pointer">
           <UploadCloud className="w-3.5 h-3.5" /> Tambah gambar
@@ -126,7 +126,7 @@ export default function BatchTrace({ isDark }) {
             <span className={`absolute top-0.5 rounded-full bg-white shadow transition-all ${auto ? 'left-[22px]' : 'left-0.5'}`} style={{ height: 18, width: 18 }} />
           </button>
         </div>
-        <p className={`text-[11px] ${sub}`}>{auto ? 'Tiap gambar dianalisis sendiri (warna, sisi kerja, kurva, toleransi latar). Rasio kanvas dan maks warna di bawah tetap berlaku.' : 'Semua gambar memakai pengaturan manual di bawah.'}</p>
+        <p className={`text-[11px] ${sub}`}>{auto ? 'Pengaturan dipilih per gambar.' : 'Semua gambar memakai pengaturan di bawah.'}</p>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
           <label className={`text-[11px] space-y-1 ${auto ? 'opacity-40' : ''}`}>
             <span className={sub}>Jumlah warna: {colors}</span>
