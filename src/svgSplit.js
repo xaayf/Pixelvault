@@ -3,7 +3,7 @@
 // subpath dari path majemuk) diukur kotak pembatasnya di koordinat akar, lalu dikelompokkan: kotak yang bertumpang
 // tindih atau berjarak <= celah digabung (union-find). Tiap kelompok = satu objek. Keluarannya klon SVG asli yang hanya
 // menyisakan elemen kelompok itu (struktur grup, transform, style, defs tetap), dengan viewBox dirapatkan ke objek.
-// Butuh DOM browser (getBoundingClientRect), jadi tidak jalan di Web Worker.
+// Butuh DOM browser (getCTM, getComputedStyle, render ke canvas), jadi tidak jalan di Web Worker.
 
 import { detectBackground, separateObjects } from './vectorize.js';
 
@@ -50,15 +50,31 @@ function tokenizeArcSafe(d) {
   return out;
 }
 
-// Kembalikan daftar subpath, masing-masing string d absolut yang berdiri sendiri.
-export function splitSubpaths(d) {
+// Uraikan d jadi subpath absolut yang berdiri sendiri, plus poligon kasar (kurva disampel) dan kotak pembatas dalam
+// koordinat lokal elemen. Dihitung murni di JS: mengukur lewat DOM (sisip elemen sementara + getBoundingClientRect)
+// memaksa tata letak ulang seluruh SVG per potongan, dan untuk SVG tracer berisi puluhan ribu path itu makan menit.
+export function parsePath(d) {
   const t = tokenizeArcSafe(d || '');
   const subs = [];
-  let cur = '';
+  let cur = '', pts = [];
   let x = 0, y = 0, sx = 0, sy = 0, cmd = '', i = 0;
+  let lcx = 0, lcy = 0, lqx = 0, lqy = 0, prev = '';
   const f = (v) => +v.toFixed(3);
+  const close = () => {
+    if (!cur) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let k = 0; k < pts.length; k += 2) { const px = pts[k], py = pts[k + 1]; if (px < x0) x0 = px; if (px > x1) x1 = px; if (py < y0) y0 = py; if (py > y1) y1 = py; }
+    subs.push({ d: cur, pts: Float64Array.from(pts), box: { x0, y0, x1, y1 } });
+  };
+  const cubic = (x0, y0, a, b, c, e, x3, y3) => {
+    for (let k = 1; k <= 4; k++) {
+      const u = k / 4, m = 1 - u;
+      pts.push(m * m * m * x0 + 3 * m * m * u * a + 3 * m * u * u * c + u * u * u * x3, m * m * m * y0 + 3 * m * m * u * b + 3 * m * u * u * e + u * u * u * y3);
+    }
+    // titik kontrol ikut kotak (konservatif, murah)
+  };
   while (i < t.length) {
-    if (typeof t[i] === 'string') { cmd = t[i++]; if (cmd === 'Z' || cmd === 'z') { cur += ' Z'; x = sx; y = sy; continue; } }
+    if (typeof t[i] === 'string') { cmd = t[i++]; if (cmd === 'Z' || cmd === 'z') { cur += ' Z'; x = sx; y = sy; prev = 'Z'; continue; } }
     else if (!cmd) { i++; continue; }
     const C = cmd.toUpperCase(), rel = cmd !== C;
     const n = NARGS[C];
@@ -71,34 +87,90 @@ export function splitSubpaths(d) {
     switch (C) {
       case 'M': {
         const nx = rel ? x + a[0] : a[0], ny = rel ? y + a[1] : a[1];
-        if (cur) subs.push(cur);
-        cur = `M ${f(nx)} ${f(ny)}`;
+        close();
+        cur = `M ${f(nx)} ${f(ny)}`; pts = [nx, ny];
         x = sx = nx; y = sy = ny;
         cmd = rel ? 'l' : 'L'; // pasangan berikutnya setelah M adalah L
         break;
       }
-      case 'L': { x = rel ? x + a[0] : a[0]; y = rel ? y + a[1] : a[1]; cur += ` L ${f(x)} ${f(y)}`; break; }
-      case 'H': { x = rel ? x + a[0] : a[0]; cur += ` L ${f(x)} ${f(y)}`; break; }
-      case 'V': { y = rel ? y + a[0] : a[0]; cur += ` L ${f(x)} ${f(y)}`; break; }
-      case 'C': {
-        const p = rel ? [x + a[0], y + a[1], x + a[2], y + a[3], x + a[4], y + a[5]] : a;
-        cur += ` C ${p.map(f).join(' ')}`; x = p[4]; y = p[5]; break;
+      case 'L': { x = rel ? x + a[0] : a[0]; y = rel ? y + a[1] : a[1]; cur += ` L ${f(x)} ${f(y)}`; pts.push(x, y); break; }
+      case 'H': { x = rel ? x + a[0] : a[0]; cur += ` L ${f(x)} ${f(y)}`; pts.push(x, y); break; }
+      case 'V': { y = rel ? y + a[0] : a[0]; cur += ` L ${f(x)} ${f(y)}`; pts.push(x, y); break; }
+      case 'C': case 'S': {
+        let c1x, c1y, c2x, c2y, ex, ey;
+        if (C === 'C') {
+          const p = rel ? [x + a[0], y + a[1], x + a[2], y + a[3], x + a[4], y + a[5]] : a;
+          [c1x, c1y, c2x, c2y, ex, ey] = p;
+        } else {
+          const p = rel ? [x + a[0], y + a[1], x + a[2], y + a[3]] : a;
+          const refl = prev === 'C' || prev === 'S';
+          c1x = refl ? 2 * x - lcx : x; c1y = refl ? 2 * y - lcy : y;
+          [c2x, c2y, ex, ey] = p;
+        }
+        cur += ` C ${[c1x, c1y, c2x, c2y, ex, ey].map(f).join(' ')}`;
+        cubic(x, y, c1x, c1y, c2x, c2y, ex, ey);
+        lcx = c2x; lcy = c2y; x = ex; y = ey;
+        break;
       }
-      case 'S': case 'Q': {
-        const p = rel ? [x + a[0], y + a[1], x + a[2], y + a[3]] : a;
-        cur += ` ${C} ${p.map(f).join(' ')}`; x = p[2]; y = p[3]; break;
+      case 'Q': case 'T': {
+        let qx, qy, ex, ey;
+        if (C === 'Q') { const p = rel ? [x + a[0], y + a[1], x + a[2], y + a[3]] : a; [qx, qy, ex, ey] = p; }
+        else { const refl = prev === 'Q' || prev === 'T'; qx = refl ? 2 * x - lqx : x; qy = refl ? 2 * y - lqy : y; ex = rel ? x + a[0] : a[0]; ey = rel ? y + a[1] : a[1]; }
+        cur += ` Q ${[qx, qy, ex, ey].map(f).join(' ')}`;
+        cubic(x, y, x + (2 / 3) * (qx - x), y + (2 / 3) * (qy - y), ex + (2 / 3) * (qx - ex), ey + (2 / 3) * (qy - ey), ex, ey);
+        lqx = qx; lqy = qy; x = ex; y = ey;
+        break;
       }
-      case 'T': { x = rel ? x + a[0] : a[0]; y = rel ? y + a[1] : a[1]; cur += ` T ${f(x)} ${f(y)}`; break; }
       case 'A': {
         const ex = rel ? x + a[5] : a[5], ey = rel ? y + a[6] : a[6];
-        cur += ` A ${f(a[0])} ${f(a[1])} ${f(a[2])} ${a[3] ? 1 : 0} ${a[4] ? 1 : 0} ${f(ex)} ${f(ey)}`; x = ex; y = ey; break;
+        cur += ` A ${f(a[0])} ${f(a[1])} ${f(a[2])} ${a[3] ? 1 : 0} ${a[4] ? 1 : 0} ${f(ex)} ${f(ey)}`;
+        // busur: titik tengah kasar ke arah sapuan + ujung (cukup untuk kotak dan uji isi)
+        const mx = (x + ex) / 2, my = (y + ey) / 2, dx = ex - x, dy = ey - y, L = Math.hypot(dx, dy) || 1;
+        const r = Math.min(Math.max(Math.abs(a[0]), Math.abs(a[1])), L / 2 + Math.max(Math.abs(a[0]), Math.abs(a[1])));
+        const sg = (a[4] ? 1 : -1) * (a[3] ? 1 : 0.5);
+        pts.push(mx - (dy / L) * r * sg, my + (dx / L) * r * sg, ex, ey);
+        x = ex; y = ey;
+        break;
       }
       default: break;
     }
+    prev = C;
   }
-  if (cur) subs.push(cur);
-  // S/T setelah pemecahan masih merujuk titik kontrol sebelumnya di subpath yang sama, jadi aman (subpath tidak dipotong di tengah).
+  close();
   return subs;
+}
+
+export const splitSubpaths = (d) => parsePath(d).map((sp) => sp.d);
+
+// Path majemuk: subpath di dalam subpath lain pada kedalaman ganjil adalah lubang. Lubang selalu ikut nasib induknya
+// (dibuang/masuk objek yang sama). Tanpa ini, membuang bagian luar latar putih hasil tracer meninggalkan lubangnya, dan
+// lubang berbentuk siluet objek itu tergambar sebagai bidang putih penuh di belakang objek (pinggiran putih, panel jadi putih).
+function linkHoles(ps) {
+  const area = (b) => (b.x1 - b.x0) * (b.y1 - b.y0);
+  const order = ps.map((_, i) => i).sort((i, j) => area(ps[j].lbox) - area(ps[i].lbox));
+  const parent = new Int32Array(ps.length).fill(-1);
+  for (let a = 0; a < order.length; a++) {
+    const s = ps[order[a]], b = s.lbox;
+    // induk = subpath terkecil yang memuatnya; kandidat urut dari terbesar, jadi yang terakhir cocok adalah terkecil
+    for (let c = 0; c < a; c++) {
+      const t = ps[order[c]], tb = t.lbox;
+      if (b.x0 < tb.x0 || b.y0 < tb.y0 || b.x1 > tb.x1 || b.y1 > tb.y1) continue;
+      if (inPoly(t.pts, s.pts[0], s.pts[1]) || (s.pts.length > 4 && inPoly(t.pts, s.pts[2], s.pts[3]))) parent[order[a]] = order[c];
+    }
+  }
+  const depth = (i) => { let d = 0; for (let p = parent[i]; p >= 0; p = parent[p]) d++; return d; };
+  ps.forEach((pc, i) => { if (depth(i) % 2 === 1) pc.hole = ps[parent[i]]; });
+}
+
+// titik dalam poligon (aturan genap-ganjil), pts datar [x0,y0,x1,y1,...]
+function inPoly(pts, px, py) {
+  let ins = false;
+  const n = pts.length;
+  for (let i = 0, j = n - 2; i < n; j = i, i += 2) {
+    const yi = pts[i + 1], yj = pts[j + 1];
+    if ((yi > py) !== (yj > py) && px < ((pts[j] - pts[i]) * (py - yi)) / (yj - yi) + pts[i]) ins = !ins;
+  }
+  return ins;
 }
 
 // ---------- ukur ----------
@@ -131,9 +203,6 @@ function measure(svgText) {
   host.appendChild(live);
   document.body.appendChild(host);
   try {
-    const base = live.getBoundingClientRect();
-    const sx = vb[2] / (base.width || vb[2]), sy = vb[3] / (base.height || vb[3]);
-    const toBox = (r) => ({ x0: vb[0] + (r.left - base.left) * sx, y0: vb[1] + (r.top - base.top) * sy, x1: vb[0] + (r.right - base.left) * sx, y1: vb[1] + (r.bottom - base.top) * sy });
     const fillOf = (el) => {
       const m = (getComputedStyle(el).fill || '').match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/);
       return m ? [+m[1], +m[2], +m[3]] : null;
@@ -141,25 +210,30 @@ function measure(svgText) {
     const liveEls = [...live.querySelectorAll('*')];
     const docEls = [...root.querySelectorAll('*')];
     const pieces = [];
+    const mapBox = (m, b) => {
+      const xs = [], ys = [];
+      for (const [px, py] of [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]]) { xs.push(m.a * px + m.c * py + m.e + vb[0]); ys.push(m.b * px + m.d * py + m.f + vb[1]); }
+      return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    };
     liveEls.forEach((el, k) => {
       if (!GRAPHIC.has(el.localName) || isSkipped(el, live)) return;
       const docEl = docEls[k];
+      const m = el.getCTM();
+      if (!m) return;
+      const ctm = { a: m.a, b: m.b, c: m.c, d: m.d, e: m.e, f: m.f };
+      const fill = fillOf(el);
       if (el.localName === 'path') {
-        const subs = splitSubpaths(el.getAttribute('d'));
-        if (subs.length > 1) {
-          const tmp = el.cloneNode(false);
-          el.parentNode.insertBefore(tmp, el);
-          subs.forEach((d, si) => {
-            tmp.setAttribute('d', d);
-            const r = tmp.getBoundingClientRect();
-            if (r.width > 0 || r.height > 0) pieces.push({ el: docEl, sub: si, d, box: toBox(r), fill: fillOf(el) });
-          });
-          tmp.remove();
-          return;
-        }
+        const subs = parsePath(el.getAttribute('d')).filter((sp) => sp.box.x1 >= sp.box.x0);
+        const ps = subs.map((sp, si) => ({ el: docEl, k, sub: subs.length > 1 ? si : -1, d: sp.d, pts: sp.pts, lbox: sp.box, ctm, box: null, fill, hole: null }));
+        if (subs.length > 1) linkHoles(ps);
+        ps.forEach((pc) => { pc.box = mapBox(ctm, pc.lbox); pieces.push(pc); });
+        return;
       }
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 || r.height > 0) pieces.push({ el: docEl, sub: -1, box: toBox(r), fill: fillOf(el) });
+      let bb;
+      try { bb = el.getBBox(); } catch { return; }
+      if (!(bb.width > 0 || bb.height > 0)) return;
+      const lb = { x0: bb.x, y0: bb.y, x1: bb.x + bb.width, y1: bb.y + bb.height };
+      pieces.push({ el: docEl, k, sub: -1, pts: Float64Array.of(lb.x0, lb.y0, lb.x1, lb.y0, lb.x1, lb.y1, lb.x0, lb.y1), ctm, box: mapBox(ctm, lb), fill });
     });
     // Unit = anak tingkat atas (setelah membuka grup pembungkus tunggal) bila semuanya grup <g>, misalnya objek-1..N
     // dari Auto-Trace. Potongan dalam satu unit selalu satu objek. Dipakai hanya kalau kotak unit hampir tidak saling
@@ -192,14 +266,9 @@ function measure(svgText) {
   }
 }
 
-// ---------- objek dari hasil render ----------
-// SVG dirender jadi gambar (sisi panjang ~1600 px), lalu latar dan objek dicari dengan mesin yang sama seperti Auto-Trace.
-// Ini tahan terhadap SVG hasil tracer lain yang ikut men-trace latar putih menjadi potongan besar yang menyambung ke semua
-// objek (dengan metode kotak saja semuanya jadi satu objek).
-async function rasterObjects(svgText, vb, gapRel) {
-  const long = 1600;
-  const k = long / Math.max(vb[2], vb[3]);
-  const RW = Math.max(1, Math.round(vb[2] * k)), RH = Math.max(1, Math.round(vb[3] * k));
+// ---------- render ----------
+// Render teks SVG ke ImageData (latar putih). hideK: indeks elemen (urutan querySelectorAll('*')) yang disembunyikan.
+async function renderSvg(svgText, vb, RW, RH, hideK) {
   const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
   const root = doc.documentElement;
   root.setAttribute('width', String(RW));
@@ -207,6 +276,7 @@ async function rasterObjects(svgText, vb, gapRel) {
   root.setAttribute('viewBox', vb.join(' '));
   root.setAttribute('preserveAspectRatio', 'none');
   if (!root.getAttribute('xmlns')) root.setAttribute('xmlns', SVGNS);
+  if (hideK && hideK.size) { const els = root.querySelectorAll('*'); hideK.forEach((k) => els[k]?.setAttribute('display', 'none')); }
   const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)], { type: 'image/svg+xml' }));
   try {
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('render gagal')); i.src = url; });
@@ -215,25 +285,75 @@ async function rasterObjects(svgText, vb, gapRel) {
     const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, RW, RH);
     ctx.drawImage(img, 0, 0, RW, RH);
-    const imgd = ctx.getImageData(0, 0, RW, RH);
-    const bg = detectBackground(imgd, { tol: 10, shadow: false });
-    // dilasi dari kedua sisi: celah g tertutup bila r >= g/2
-    const sep = separateObjects(bg.mask, RW, RH, { dilate: Math.max(1, (gapRel * long) / 2) });
-    // warna latar = median piksel tepi
-    const rs = [], gs = [], bs = [];
-    const d = imgd.data;
-    const sample = (x, y) => { const i = (y * RW + x) * 4; rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]); };
-    for (let x = 0; x < RW; x += 2) { sample(x, 0); sample(x, RH - 1); }
-    for (let y = 0; y < RH; y += 2) { sample(0, y); sample(RW - 1, y); }
-    const med = (a) => a.sort((u, v) => u - v)[a.length >> 1];
-    const sx = vb[2] / RW, sy = vb[3] / RH;
-    const objects = sep.objects.map((o) => ({
-      box: { x0: vb[0] + (o.x - 1) * sx, y0: vb[1] + (o.y - 1) * sy, x1: vb[0] + (o.x + o.w + 1) * sx, y1: vb[1] + (o.y + o.h + 1) * sy }
-    }));
-    return { objects, bgColor: [med(rs), med(gs), med(bs)] };
+    return ctx.getImageData(0, 0, RW, RH);
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+// Potongan sewarna latar yang terletak di luar garis objek (tepian antialias putih hasil tracer lain, langit putih yang
+// tersambung ke latar). Diuji dengan titik sampel di dalam isian potongan (isPointInFill) terhadap mask latar dari render
+// tanpa potongan sewarna latar: >= 50% titik jatuh di latar -> potongan latar. Isian putih yang tertutup garis (baju,
+// badan tas) tidak terjangkau banjir latar, jadi tetap.
+function fringePieces(vb, cand, mask, RW, RH) {
+  const out = new Set();
+  const kx = RW / vb[2], ky = RH / vb[3];
+  cand.forEach((p) => {
+    const P = p.pts;
+    if (!P || P.length < 6) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < P.length; i += 2) { if (P[i] < x0) x0 = P[i]; if (P[i] > x1) x1 = P[i]; if (P[i + 1] < y0) y0 = P[i + 1]; if (P[i + 1] > y1) y1 = P[i + 1]; }
+    if (!(x1 > x0 && y1 > y0)) return;
+    const m = p.ctm;
+    let hit = 0, inBg = 0;
+    for (const n of [8, 20]) {
+      hit = 0; inBg = 0;
+      for (let j = 0; j < n; j++) {
+        const py = y0 + ((j + 0.5) / n) * (y1 - y0);
+        for (let i = 0; i < n; i++) {
+          const px = x0 + ((i + 0.5) / n) * (x1 - x0);
+          if (!inPoly(P, px, py)) continue;
+          hit++;
+          const X = Math.floor((m.a * px + m.c * py + m.e) * kx), Y = Math.floor((m.b * px + m.d * py + m.f) * ky);
+          if (X < 0 || Y < 0 || X >= RW || Y >= RH || mask[Y * RW + X]) inBg++;
+        }
+      }
+      if (hit >= 6) break;
+    }
+    if (hit > 0 && inBg >= 0.5 * hit) out.add(p);
+  });
+  return out;
+}
+
+// ---------- objek dari hasil render ----------
+// SVG dirender jadi gambar (sisi panjang ~1600 px), lalu latar dan objek dicari dengan mesin yang sama seperti Auto-Trace.
+// Render pertama hanya untuk warna latar. Render kedua menyembunyikan semua elemen sewarna latar, supaya tepian putih
+// hasil tracer lain tidak menjembatani dua objek yang berdekatan.
+async function rasterObjects(svgText, vb, gapRel, pieces, dropBackground) {
+  const long = 1600;
+  const k = long / Math.max(vb[2], vb[3]);
+  const RW = Math.max(1, Math.round(vb[2] * k)), RH = Math.max(1, Math.round(vb[3] * k));
+  const first = await renderSvg(svgText, vb, RW, RH, null);
+  const rs = [], gs = [], bs = [];
+  const d = first.data;
+  const sample = (x, y) => { const i = (y * RW + x) * 4; rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]); };
+  for (let x = 0; x < RW; x += 2) { sample(x, 0); sample(x, RH - 1); }
+  for (let y = 0; y < RH; y += 2) { sample(0, y); sample(RW - 1, y); }
+  const med = (a) => a.sort((u, v) => u - v)[a.length >> 1];
+  const bc = [med(rs), med(gs), med(bs)];
+  const nearBg = (f) => !!f && Math.abs(f[0] - bc[0]) + Math.abs(f[1] - bc[1]) + Math.abs(f[2] - bc[2]) <= 36;
+  const hideK = new Set();
+  if (dropBackground) pieces.forEach((p) => { if (nearBg(p.fill)) hideK.add(p.k); });
+  const imgd = hideK.size ? await renderSvg(svgText, vb, RW, RH, hideK) : first;
+  const bg = detectBackground(imgd, { tol: 10, shadow: false });
+  // dilasi dari kedua sisi: celah g tertutup bila r >= g/2
+  const sep = separateObjects(bg.mask, RW, RH, { dilate: Math.max(1, (gapRel * long) / 2) });
+  const sx = vb[2] / RW, sy = vb[3] / RH;
+  const objects = sep.objects.map((o) => ({
+    box: { x0: vb[0] + (o.x - 1) * sx, y0: vb[1] + (o.y - 1) * sy, x1: vb[0] + (o.x + o.w + 1) * sx, y1: vb[1] + (o.y + o.h + 1) * sy }
+  }));
+  const fringe = dropBackground ? fringePieces(vb, pieces.filter((p) => nearBg(p.fill)), bg.mask, RW, RH) : new Set();
+  return { objects, bgColor: bc, nearBg, fringe };
 }
 
 const interArea = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
@@ -287,17 +407,17 @@ const area = (b) => Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0);
 export async function splitSvg(svgText, { gapRel = 0.005, dropBackground = true, ratio = 'asli', marginRel = 0.04, minRel = 0.003 } = {}) {
   const { doc, root, vb, pieces: all } = measure(svgText);
   const canvasArea = vb[2] * vb[3];
-  const bgPieces = dropBackground ? all.filter((p) => area(p.box) >= 0.85 * canvasArea) : [];
-  let pieces = all.filter((p) => !bgPieces.includes(p));
+  const bgPieces = dropBackground ? all.filter((p) => !p.hole && area(p.box) >= 0.85 * canvasArea) : [];
+  const holes = all.filter((p) => p.hole);
+  let pieces = all.filter((p) => !p.hole && !bgPieces.includes(p));
   if (pieces.length === 0) throw new Error('Tidak ada objek yang bisa dipisah');
   let list = null;
   let ras = null;
-  try { ras = await rasterObjects(svgText, vb, gapRel); } catch { ras = null; }
+  try { ras = await rasterObjects(svgText, vb, gapRel, pieces, dropBackground); } catch { ras = null; }
   if (ras && ras.objects.length >= 2) {
     // Tiap potongan masuk ke objek render yang kotaknya paling banyak ia timpa. Potongan sewarna latar yang menimpa >= 2
     // objek (latar putih di sela-sela objek) atau tidak menimpa objek mana pun dianggap latar.
-    const bc = ras.bgColor;
-    const nearBg = (f) => f && Math.abs(f[0] - bc[0]) + Math.abs(f[1] - bc[1]) + Math.abs(f[2] - bc[2]) <= 36;
+    const { nearBg, fringe } = ras;
     const groupsR = ras.objects.map((o) => ({ pieces: [], box: o.box }));
     const keep = [];
     pieces.forEach((p) => {
@@ -308,7 +428,7 @@ export async function splitSvg(svgText, { gapRel = 0.005, dropBackground = true,
         if (ia > 0.1 * pa) hits++;
         if (ia > bi) { bi = ia; best = i; }
       });
-      if (dropBackground && nearBg(p.fill) && (hits >= 2 || best < 0)) { bgPieces.push(p); return; }
+      if (dropBackground && (fringe.has(p) || (nearBg(p.fill) && (hits >= 2 || best < 0)))) { bgPieces.push(p); return; }
       if (best < 0) {
         const cx = (p.box.x0 + p.box.x1) / 2, cy = (p.box.y0 + p.box.y1) / 2;
         let bd = Infinity;
@@ -324,6 +444,10 @@ export async function splitSvg(svgText, { gapRel = 0.005, dropBackground = true,
     list = groupsR.filter((g) => g.pieces.length);
   }
   if (!list) list = clusterByBoxes(pieces, vb, gapRel, minRel);
+  // lubang ikut induknya (induk lubang selalu bentuk luar karena kedalamannya genap)
+  const groupOf = new Map();
+  list.forEach((g) => g.pieces.forEach((p) => groupOf.set(p, g)));
+  holes.forEach((h) => { const g = groupOf.get(h.hole); if (g) g.pieces.push(h); else bgPieces.push(h); });
   return finish(list, { doc, root, vb, all, bgPieces, ratio, marginRel });
 }
 
