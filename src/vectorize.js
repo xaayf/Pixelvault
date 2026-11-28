@@ -576,7 +576,9 @@ function smoothOuterRing(lab, cw, ch, K) {
 }
 
 // Komponen terhubung kecil (bintik) digabung ke label tetangga yang paling banyak menyentuhnya.
-function despeckle(lab, cw, ch, K, minArea, accept = null) {
+// keepPal: bila diberi, bintik gelap kecil (>= 3 px) yang jauh lebih gelap daripada sekelilingnya (L turun > 35) dibiarkan.
+// Itu mata/titik/alis kartun 2-4 px, bukan derau antialias (derau antialias warnanya di antara warna tetangganya).
+function despeckle(lab, cw, ch, K, minArea, accept = null, keepPal = null) {
   const seen = new Uint8Array(cw * ch);
   const stack = new Int32Array(cw * ch);
   const cnt = new Int32Array(K + 1);
@@ -605,6 +607,7 @@ function despeckle(lab, cw, ch, K, minArea, accept = null) {
     }
     let best = -2, bc = 0;
     for (let c = 0; c <= K; c++) if (cnt[c] > bc) { bc = cnt[c]; best = c === K ? -1 : c; }
+    if (keepPal && best >= 0 && n >= 3 && keepPal[L].lab[0] < keepPal[best].lab[0] - 35) continue;
     if (best !== -2 && (!accept || accept(best))) for (const p of members) lab[p] = best;
   }
 }
@@ -1228,8 +1231,8 @@ export function traceImageData(imgd, opts = {}) {
       // bintik dibuang dengan ambang yang ikut ukuran objek (objek besar punya bintik antialias lebih besar)
       let objPx = 0;
       for (let p = 0; p < lab.length; p++) if (lab[p] >= 0) objPx++;
-      const CL = opts._clean ?? 7; // bit uji: 1 sliver, 2 bintik terang, 4 ambang bintik berskala
-      despeckle(lab, cw, ch, pal.length, CL & 4 ? Math.max(8, Math.min(60, Math.round(objPx * 0.00012))) : 8);
+      const CL = opts._clean ?? 7; // bit uji: 1 sliver, 2 bintik terang, 4 ambang bintik berskala, 8 matikan lindungi titik gelap
+      despeckle(lab, cw, ch, pal.length, CL & 4 ? Math.max(8, Math.min(60, Math.round(objPx * 0.00012))) : 8, null, CL & 8 ? null : pal);
       // mode gradien: batas pita sengaja dipertahankan untuk digabung; menggeser batasnya bisa menyambung bidang berbeda
       if (CL & 1 && !gradient) cleanSlivers(lab, cw, ch, pal);
       // bintik terang = sisa antialias di latar terang. Di latar gelap, potongan terang kecil adalah isi (huruf putih kecil).
