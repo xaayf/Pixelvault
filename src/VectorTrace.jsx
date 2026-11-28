@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import GlassSelect from './GlassSelect.jsx';
-import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, Image as ImageIcon, MousePointerClick, Undo2, ScanSearch, PenTool, ListChecks, Square, CheckSquare } from 'lucide-react';
+import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, FileSearch, Image as ImageIcon, MousePointerClick, Undo2, ScanSearch, PenTool, ListChecks, Square, CheckSquare } from 'lucide-react';
 import BatchTrace from './BatchTrace.jsx';
 import SvgSplit from './SvgSplit.jsx';
+import SvgInspect from './SvgInspect.jsx';
 import { DETAIL_LEVELS, SMOOTHNESS, RATIOS, DEFAULT_LIMITS, meanAbsDiff } from './vectorize.js';
 import { makeZip } from './zip.js';
 import { outlineSvg, findHotspots, adobeChecklist } from './inspect.js';
@@ -542,17 +543,18 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
 const MODES = [
   { key: 'satu', label: 'Satu gambar', icon: ImageIcon },
   { key: 'batch', label: 'Batch PNG', icon: Layers },
-  { key: 'pecah', label: 'Pecah SVG', icon: Scissors }
+  { key: 'pecah', label: 'Pecah SVG', icon: Scissors },
+  { key: 'inspeksi', label: 'Inspeksi SVG', icon: FileSearch }
 ];
 
-// Tab Auto-Trace: tiga mode. Semua mode tetap terpasang (disembunyikan saja) supaya hasil dan antrean tidak hilang saat pindah mode.
+// Tab Auto-Trace: empat mode. Semua mode tetap terpasang (disembunyikan saja) supaya hasil dan antrean tidak hilang saat pindah mode.
 export default function VectorTrace({ imageUrl, baseName, isDark }) {
   const [mode, setMode] = useState('satu');
   const panel = isDark ? 'bg-slate-900/80 border-white/10' : 'bg-white border-slate-200';
   return (
     <div className={`p-4 sm:p-5 rounded-2xl border ${panel} backdrop-blur-xl space-y-4`}>
       <h2 className="text-base font-bold flex items-center gap-2"><Shapes className="w-4 h-4 text-cyan-400" /> Auto-Trace ke SVG (Adobe Stock Vector)</h2>
-      <div role="tablist" aria-label="Mode Auto-Trace" className={`grid grid-cols-3 gap-1 p-1 rounded-xl border ${isDark ? 'border-white/10 bg-white/[0.04]' : 'border-slate-200 bg-slate-100'}`}>
+      <div role="tablist" aria-label="Mode Auto-Trace" className={`grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl border ${isDark ? 'border-white/10 bg-white/[0.04]' : 'border-slate-200 bg-slate-100'}`}>
         {MODES.map((m) => (
           <button key={m.key} role="tab" aria-selected={mode === m.key} onClick={() => setMode(m.key)}
             className={`min-h-[40px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${mode === m.key ? 'bg-gradient-to-r from-cyan-500/80 to-indigo-500/80 text-white' : isDark ? 'text-slate-300' : 'text-slate-600'}`}>
@@ -563,6 +565,7 @@ export default function VectorTrace({ imageUrl, baseName, isDark }) {
       <div hidden={mode !== 'satu'}><SingleTrace imageUrl={imageUrl} baseName={baseName} isDark={isDark} /></div>
       <div hidden={mode !== 'batch'}><BatchTrace isDark={isDark} /></div>
       <div hidden={mode !== 'pecah'}><SvgSplit isDark={isDark} /></div>
+      <div hidden={mode !== 'inspeksi'}><SvgInspect isDark={isDark} /></div>
     </div>
   );
 }

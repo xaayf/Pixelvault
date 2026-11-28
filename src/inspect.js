@@ -175,3 +175,88 @@ export function adobeChecklist(result, { maxNodes, maxColors }) {
   ];
   return { auto, manual };
 }
+
+// ---------- SVG dari luar (Illustrator Image Trace, vectorizer online, PixelVault lama) ----------
+// Analisis berbasis teks supaya bisa diuji di Node. Menghitung semua bentuk (path, polygon, rect, ...), bukan hanya
+// <path/> tertutup sendiri seperti analyzeSvg. Titik = titik akhir tiap ruas (argumen implisit ikut dihitung).
+const ARGS = { m: 2, l: 2, h: 1, v: 1, c: 6, s: 4, q: 4, t: 2, a: 7, z: 0 };
+export function pathStats(d) {
+  let nodes = 0, sub = 0, closed = 0;
+  const re = /([MmLlHhVvCcSsQqTtAaZz])([^MmLlHhVvCcSsQqTtAaZz]*)/g;
+  let m;
+  while ((m = re.exec(d))) {
+    const c = m[1].toLowerCase();
+    if (c === 'z') { closed++; continue; }
+    const n = (m[2].match(/-?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/gi) || []).length;
+    const segs = Math.max(1, Math.floor(n / ARGS[c]));
+    if (c === 'm') sub++;
+    nodes += segs;
+  }
+  return { nodes, sub, open: Math.max(0, sub - closed) };
+}
+
+const attr = (tag, name) => {
+  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*("([^"]*)"|'([^']*)')`, 'i'));
+  if (m) return m[2] ?? m[3];
+  const st = tag.match(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/i);
+  if (st) { const s = (st[2] ?? st[3]).match(new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`, 'i')); if (s) return s[1].trim(); }
+  return null;
+};
+
+export function analyzeForeignSvg(svg) {
+  const root = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+  if (!root) throw new Error('Bukan file SVG');
+  let vb = attr(root, 'viewBox');
+  let W, H, ox = 0, oy = 0;
+  if (vb) { [ox, oy, W, H] = vb.trim().split(/[\s,]+/).map(Number); }
+  else {
+    W = parseFloat(attr(root, 'width')) || 0; H = parseFloat(attr(root, 'height')) || 0;
+    if (!W || !H) throw new Error('SVG tanpa viewBox dan tanpa ukuran');
+    vb = `0 0 ${W} ${H}`;
+  }
+  const shapes = svg.match(/<(path|polygon|polyline|rect|circle|ellipse|line)\b[^>]*>/gi) || [];
+  const fills = new Set();
+  let nodes = 0, open = 0, strokes = 0;
+  for (const t of shapes) {
+    const tag = t.match(/^<(\w+)/)[1].toLowerCase();
+    const fill = attr(t, 'fill');
+    const stroke = attr(t, 'stroke');
+    const filled = !(fill && /^none$/i.test(fill));
+    if (filled) fills.add((fill || '#000').toLowerCase());
+    if (stroke && !/^none$/i.test(stroke)) { strokes++; fills.add(stroke.toLowerCase()); }
+    if (tag === 'path') {
+      const st = pathStats(attr(t, 'd') || '');
+      nodes += st.nodes;
+      if (filled) open += st.open;
+    } else if (tag === 'polygon' || tag === 'polyline') {
+      nodes += Math.floor(((attr(t, 'points') || '').match(/-?[\d.]+(?:e[-+]?\d+)?/gi) || []).length / 2);
+      if (tag === 'polyline' && filled) open++;
+    } else nodes += tag === 'line' ? 2 : 4;
+  }
+  const hasRaster = /<image\b/i.test(svg);
+  const hasEffects = /<(?:filter|mask|clipPath|radialGradient)\b/i.test(svg) || /(?:^|[\s;"'])(?:fill-)?opacity\s*[:=]\s*["']?(?!1(?:\.0*)?["';\s])0?\.\d/i.test(svg);
+  const hasText = /<text\b/i.test(svg);
+  const gradients = (svg.match(/<linearGradient\b/gi) || []).length;
+  return { W, H, ox, oy, viewBox: vb, shapes: shapes.length, nodes, colors: fills.size, open, strokes, hasRaster, hasEffects, hasText, gradients, bytes: svg.length };
+}
+
+// Daftar periksa untuk SVG unggahan (tanpa data trace)
+export function svgChecklist(st, { maxNodes, maxColors, hotspots = null }) {
+  const spots = hotspots ? hotspots.spots.length : null;
+  const auto = [
+    { id: 'fmt', ok: true, label: 'Format SVG (diterima Adobe bersama AI/EPS)' },
+    { id: 'raster', ok: !st.hasRaster, label: st.hasRaster ? 'Ada gambar raster tertanam (Adobe menolak)' : 'Tanpa gambar raster tertanam' },
+    { id: 'fx', ok: !st.hasEffects, label: st.hasEffects ? 'Ada efek (filter/mask/clip/transparansi/gradasi radial)' : 'Tanpa efek (filter/mask/transparansi)' },
+    { id: 'text', ok: !st.hasText, label: st.hasText ? 'Ada teks hidup; ubah ke outline (Create Outlines)' : 'Tanpa teks hidup' },
+    { id: 'closed', ok: st.open === 0, label: st.open === 0 ? 'Semua bidang isi tertutup' : `${st.open} bidang isi belum tertutup` },
+    { id: 'nodes', ok: st.nodes <= maxNodes, label: `${st.nodes} titik (batas ${maxNodes})` },
+    { id: 'colors', ok: st.colors <= maxColors, label: `${st.colors} warna (batas ${maxColors})` },
+    { id: 'spots', ok: spots === 0, label: spots == null ? 'Bagian rawan: unggah gambar asli (PNG/JPG) untuk mengecek' : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan, cek dari dekat` }
+  ];
+  const manual = [
+    { id: 'look', label: 'Sudah cek bagian rawan + mode Outline di zoom 8x' },
+    { id: 'ai', label: 'Saat unggah: centang "Created using generative AI tools"' },
+    { id: 'meta', label: 'Judul & keyword tanpa nama merek, seniman, atau karakter' }
+  ];
+  return { auto, manual };
+}
