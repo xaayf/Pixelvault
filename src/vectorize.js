@@ -20,9 +20,11 @@ export const RATIOS = {
 // Batas peringatan. Adobe tidak mempublikasikan angka pasti; ini asumsi awal dan bisa diubah dari UI.
 // Kehalusan kurva: toleransi pencocokan Bezier (px sumber) dan sigma blur kontur (px sumber).
 export const SMOOTHNESS = {
-  detail: { label: 'Detail (ikuti tepi asli)', tol: 0.8, blur: 0.8 },
-  seimbang: { label: 'Seimbang (disarankan)', tol: 1.4, blur: 1.2 },
-  halus: { label: 'Sangat halus (node paling sedikit)', tol: 2, blur: 1.6 },
+  detail: { label: 'Detail (ikuti tepi asli)', tol: 0.8, blur: 0.5 },
+  // Seimbang dulu tol 1.4 / blur 1.2: blur sebesar itu menutup mata/titik 3 px dan menyatukan garis 2 px pada ilustrasi
+  // kecil (panel ~370 px). Batas warna sudah sub-piksel dari refineLabels, jadi blur kecil cukup untuk membuang tangga.
+  seimbang: { label: 'Seimbang (disarankan)', tol: 1.1, blur: 0.75 },
+  halus: { label: 'Sangat halus (node paling sedikit)', tol: 1.8, blur: 1.3 },
   tangga: { label: 'Mode lama (garis tangga piksel)', tol: 0, blur: 0 }
 };
 
@@ -67,8 +69,8 @@ export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
   const { width: w, height: h, data } = imgd;
   const chromaOf = (i) => Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
   const lumOf = (i) => 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-  const cs = [], ls = [];
-  const sample = (x, y) => { const i = (y * w + x) * 4; if (data[i + 3] > 0) { cs.push(chromaOf(i)); ls.push(lumOf(i)); } };
+  const cs = [], ls = [], rs = [], gs = [], bs = [];
+  const sample = (x, y) => { const i = (y * w + x) * 4; if (data[i + 3] > 0) { cs.push(chromaOf(i)); ls.push(lumOf(i)); rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]); } };
   for (let x = 0; x < w; x++) { sample(x, 0); sample(x, h - 1); }
   for (let y = 0; y < h; y++) { sample(0, y); sample(w - 1, y); }
   const mask = new Uint8Array(w * h);
@@ -76,7 +78,10 @@ export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
   cs.sort((a, b) => a - b); ls.sort((a, b) => a - b);
   const pct = (arr, p) => arr[Math.min(arr.length - 1, Math.floor(arr.length * p))];
   const chromaThr = pct(cs, 0.95) + tol;
-  const lumThr = pct(ls, 0.05) - (shadow ? 30 : 6);
+  // Lompatan langsung dari warna tepi hanya boleh sedikit lebih gelap. Bayangan yang lebih gelap tetap terbuang lewat
+  // jalur gradasi lembut di bawah (perubahan kecil per piksel), sedangkan bidang abu terang bertepi tajam (trotoar di ujung
+  // panel ilustrasi) tidak ikut terbuang. Dulu -30, yang memakan trotoar abu muda (lum ~222) pada panel tanpa garis tepi.
+  const lumThr = pct(ls, 0.05) - (shadow ? 14 : 6);
   const isBg = (p) => {
     const i = p * 4;
     if (data[i + 3] === 0) return true;
@@ -86,10 +91,18 @@ export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
   // dan tidak terlalu berwarna. Tepi tajam (batas stiker) menghentikan aliran.
   const chromaFloor = Math.max(chromaThr, 60);
   const lumFloor = Math.max(60, lumThr - 110);
+  // Bayangan = warna latar yang digelapkan (perkalian), jadi rasio piksel/latar per kanal hampir sama. Bidang abu/krem
+  // milik ilustrasi (trotoar merah muda keabuan, ubin) rasionya tidak rata dan tidak boleh ikut terbuang walau datar.
+  const mid = (a) => { const t = a.slice().sort((u, v) => u - v); return Math.max(1, t[t.length >> 1]); };
+  const bgR = mid(rs), bgG = mid(gs), bgB = mid(bs);
+  const tintOk = (i) => {
+    const a = data[i] / bgR, b = data[i + 1] / bgG, c = data[i + 2] / bgB;
+    return Math.max(a, b, c) - Math.min(a, b, c) <= 0.03;
+  };
   const soft = (q, from) => {
     const i = q * 4, j = from * 4;
     const dd = Math.abs(data[i] - data[j]) + Math.abs(data[i + 1] - data[j + 1]) + Math.abs(data[i + 2] - data[j + 2]);
-    return dd <= 36 && chromaOf(i) <= chromaFloor && lumOf(i) >= lumFloor;
+    return dd <= 36 && chromaOf(i) <= chromaFloor && lumOf(i) >= lumFloor && tintOk(i);
   };
   const stack = new Int32Array(w * h);
   let sp = 0;
@@ -161,8 +174,16 @@ export function separateObjects(bgMask, w, h, { minRel = 0.01, minAbs = 120 } = 
   }
   const maxArea = comps.reduce((m, c) => Math.max(m, c.area), 0);
   const keep = comps.filter((c) => c.area >= Math.max(minAbs, minRel * maxArea));
-  // urut kiri->kanan lalu atas->bawah (berdasarkan titik tengah)
-  keep.sort((a, b) => (a.x0 + a.x1) / 2 - (b.x0 + b.x1) / 2);
+  // urut per baris (objek yang rentang vertikalnya bertumpang tindih = satu baris), lalu kiri->kanan dalam baris.
+  // Dulu murni kiri->kanan, jadi grid 2x5 bernomor zig-zag (atas-kiri 1, bawah-kiri 2, ...).
+  keep.sort((a, b) => a.y0 - b.y0);
+  const rows = [];
+  for (const c of keep) {
+    const row = rows.find((r) => Math.min(r.y1, c.y1) - Math.max(r.y0, c.y0) > 0.5 * Math.min(r.y1 - r.y0, c.y1 - c.y0));
+    if (row) { row.items.push(c); row.y0 = Math.min(row.y0, c.y0); row.y1 = Math.max(row.y1, c.y1); } else rows.push({ y0: c.y0, y1: c.y1, items: [c] });
+  }
+  keep.length = 0;
+  rows.forEach((r) => { r.items.sort((a, b) => a.x0 + a.x1 - b.x0 - b.x1); keep.push(...r.items); });
   const remap = new Int32Array(comps.length + 1);
   keep.forEach((c, i) => { remap[c.id] = i + 1; });
   const out = new Int32Array(w * h);
@@ -320,6 +341,10 @@ function quantize(data, labels, flat, w, h, pal, passes) {
       rgb2lab(data[i], data[i + 1], data[i + 2], lab);
       const cand = [];
       for (let c = 0; c < K; c++) if (cnt[c] >= 2) cand.push(c);
+      // Garis tipis (<= 3 px) tidak punya inti piksel datar, jadi warnanya tidak muncul di jendela. Warna palet terdekat
+      // dengan piksel ini selalu ikut jadi kandidat supaya garis hitam tipis tidak tertelan warna isian di sebelahnya.
+      const own = nearest(p);
+      if (!cand.includes(own)) cand.push(own);
       let best = -1, bd = Infinity;
       for (let u = 0; u < cand.length; u++) {
         const qa = pal[cand[u]].lab;
@@ -355,6 +380,9 @@ function quantize(data, labels, flat, w, h, pal, passes) {
             if (v >= 0) cnt[v]++;
           }
         }
+        // Hanya piksel yang nyaris sendirian (<= 2 tetangga sewarna termasuk dirinya) yang diganti: membuang bintik dan
+        // gerigi 1 px tanpa mengikis garis tipis selebar 1-2 px (filter modus biasa menghapus garis 1 px).
+        if (cnt[c0] > 2) continue;
         let best = c0, bc = cnt[c0];
         for (let c = 0; c < K; c++) if (cnt[c] > bc) { bc = cnt[c]; best = c; }
         nxt[p] = best;
@@ -469,8 +497,11 @@ function smoothOuterRing(lab, cw, ch, K) {
         }
       }
       let best = lab[y * cw + x], bc = cnt[best];
-      for (let c = 0; c < K; c++) if (cnt[c] > bc) { bc = cnt[c]; best = c; }
-      out[y * cw + x] = best;
+      let tot = 0;
+      for (let c = 0; c < K; c++) { tot += cnt[c]; if (cnt[c] > bc) { bc = cnt[c]; best = c; } }
+      // Hanya warna minoritas (< 20% cincin di sekitarnya) yang diganti: sliver antialias hilang, tapi tepi tiang abu yang
+      // memang berdampingan dengan garis hitam di cincin tidak ikut dihitamkan (dulu menebalkan garis tepi).
+      if (cnt[lab[y * cw + x]] < 0.2 * tot) out[y * cw + x] = best;
     }
   }
   lab.set(out);
@@ -596,7 +627,7 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
   return up;
 }
 
-function traceStacked(lab, cw, ch, pal, f, tol, blurPx, refine) {
+function traceStacked(lab, cw, ch, pal, f, tol, blurPx, refine, minSpeck = 3) {
   const K = pal.length;
   const area = new Int32Array(K);
   for (let i = 0; i < lab.length; i++) if (lab[i] >= 0) area[lab[i]]++;
@@ -606,17 +637,43 @@ function traceStacked(lab, cw, ch, pal, f, tol, blurPx, refine) {
   const W = cw * f, H = ch * f;
   const up = refine ? refineLabels(lab, cw, ch, f, pal, refine) : nearestUp(lab, cw, ch, f);
   const sg = blurPx * f; // sigma dalam piksel beresolusi tinggi; 3 box blur radius r punya sigma^2 = r(r+1)
-  const r = Math.max(1, Math.round((-1 + Math.sqrt(1 + 4 * sg * sg)) / 2));
+  const r = sg <= 0 ? 0 : Math.max(1, Math.round((-1 + Math.sqrt(1 + 4 * sg * sg)) / 2));
   const a = new Float32Array(W * H), b = new Float32Array(W * H);
-  const map = (p) => [(p[0] + 0.5) / f, (p[1] + 0.5) / f];
+  // kotak pembatas tiap peringkat (resolusi tinggi). Lapisan r = gabungan kotak peringkat >= r. Blur dan marching squares
+  // hanya dikerjakan di kotak itu (+ bantalan), bukan seluruh objek: kebanyakan lapisan kecil, jadi jauh lebih cepat.
+  const bx0 = new Int32Array(order.length).fill(W), by0 = new Int32Array(order.length).fill(H);
+  const bx1 = new Int32Array(order.length).fill(-1), by1 = new Int32Array(order.length).fill(-1);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const v = up[y * W + x];
+      if (v < 0) continue;
+      const rr = rank[v];
+      if (x < bx0[rr]) bx0[rr] = x; if (x > bx1[rr]) bx1[rr] = x;
+      if (y < by0[rr]) by0[rr] = y; if (y > by1[rr]) by1[rr] = y;
+    }
+  }
+  for (let rr = order.length - 2; rr >= 0; rr--) {
+    bx0[rr] = Math.min(bx0[rr], bx0[rr + 1]); by0[rr] = Math.min(by0[rr], by0[rr + 1]);
+    bx1[rr] = Math.max(bx1[rr], bx1[rr + 1]); by1[rr] = Math.max(by1[rr], by1[rr + 1]);
+  }
+  const pad = 3 * r + 3;
   const out = [];
   order.forEach((c, ri) => {
-    for (let i = 0; i < a.length; i++) { const v = up[i]; a[i] = v >= 0 && rank[v] >= ri ? 1 : 0; }
-    boxBlur(a, b, W, H, r); boxBlur(a, b, W, H, r); boxBlur(a, b, W, H, r);
-    const loops = marchContours(a, W, H, 0.5);
+    if (bx1[ri] < 0) return;
+    const X0 = Math.max(0, bx0[ri] - pad), Y0 = Math.max(0, by0[ri] - pad);
+    const X1 = Math.min(W - 1, bx1[ri] + pad), Y1 = Math.min(H - 1, by1[ri] + pad);
+    const SW = X1 - X0 + 1, SH = Y1 - Y0 + 1;
+    const fa = a.subarray(0, SW * SH), fb = b.subarray(0, SW * SH);
+    for (let y = 0; y < SH; y++) {
+      const row = (y + Y0) * W + X0;
+      for (let x = 0; x < SW; x++) { const v = up[row + x]; fa[y * SW + x] = v >= 0 && rank[v] >= ri ? 1 : 0; }
+    }
+    if (r > 0) { boxBlur(fa, fb, SW, SH, r); boxBlur(fa, fb, SW, SH, r); boxBlur(fa, fb, SW, SH, r); }
+    const loops = marchContours(fa, SW, SH, 0.5);
+    const map = (p) => [(p[0] + X0 + 0.5) / f, (p[1] + Y0 + 0.5) / f];
     let d = '';
     for (const lp of loops) {
-      if (Math.abs(polyArea(lp)) / (f * f) < 3) continue; // bintik < 3 px^2
+      if (Math.abs(polyArea(lp)) / (f * f) < minSpeck) continue; // bintik kecil
       const curves = fitLoop(lp, tol * f, { k: 3 + f });
       const sd = curvesToPath(curves, map);
       if (sd) d += (d ? ' ' : '') + sd;
@@ -643,6 +700,7 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
   }
   const ring = new Uint8Array(cw * ch);
   const rs = [], gs = [], bs = [];
+  let ringN = 0;
   for (let y = 0; y < ch; y++) {
     for (let x = 0; x < cw; x++) {
       if (!sm[y * cw + x]) continue;
@@ -653,6 +711,7 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
         if (m <= r) break;
       }
       if (m > r) continue;
+      ringN++;
       const i = ((y + y0) * w + (x + x0)) * 4;
       if (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2] >= 190) {
         ring[y * cw + x] = 1;
@@ -668,18 +727,22 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
   rgb2lab(target[0], target[1], target[2], lab);
   let best = 0, bd = Infinity;
   pal.forEach((c, i) => { const dd = (lab[0] - c.lab[0]) ** 2 + (lab[1] - c.lab[1]) ** 2 + (lab[2] - c.lab[2]) ** 2; if (dd < bd) { bd = dd; best = i; } });
-  return { color: pal[best], index: best, ring, forced: rs.length >= 30 };
+  // Hanya stiker sungguhan (cincin luar hampir seluruhnya terang) yang dipaksa. Ilustrasi bergaris tepi hitam langsung di
+  // latar putih juga punya piksel terang di cincin (antialias), tapi sebagian besar cincinnya gelap; memaksanya membuat
+  // lingkaran krem di luar garis hitam.
+  const forced = rs.length >= 30 && rs.length >= 0.7 * ringN;
+  return { color: pal[best], index: best, ring, forced };
 }
 
 export function traceImageData(imgd, opts = {}) {
   const {
     colors = 14, detail = 'sedang', removeBg = true, bgTol = 8, shadow = true, ratio = 'asli', marginRel = 0.06,
-    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true
+    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek'
   } = opts;
   const { width: w, height: h, data } = imgd;
   const lvl = DETAIL_LEVELS[detail] || DETAIL_LEVELS.sedang;
   const sm = SMOOTHNESS[smoothness] || SMOOTHNESS.seimbang;
-  const curveSmooth = sm.tol > 0, curveTol = sm.tol, curveBlur = sm.blur;
+  const curveSmooth = sm.tol > 0, curveTol = opts.curveTol ?? sm.tol, curveBlur = opts.curveBlur ?? sm.blur;
   const ratioVal = (RATIOS[ratio] || RATIOS.asli).value;
 
   let bg = { mask: new Uint8Array(w * h), ratio: 0, info: null };
@@ -696,29 +759,47 @@ export function traceImageData(imgd, opts = {}) {
   for (let p = 0; p < labels.length; p++) if (!labels[p]) removed++;
 
   const flat = flatMask(data, labels, w, h);
-  const pal = buildPalette(data, labels, Math.max(2, Math.min(24, colors | 0)), flat, mergeDE);
-  const idx = quantize(data, labels, flat, w, h, pal, smooth);
-  const tracerPal = pal.map((c) => ({ r: c.r, g: c.g, b: c.b, a: 255 }));
-  tracerPal.push({ r: 0, g: 0, b: 0, a: 0 });
+  const K0 = Math.max(2, Math.min(24, colors | 0));
+  // Palet bersama (semua objek satu palet) atau per objek. Per objek = tiap objek dapat warnanya sendiri (kulit, tomat,
+  // genteng merah tidak hilang karena palet dipakai bersama 10 ilustrasi); SVG gabungan lalu memuat gabungan semua palet.
+  const perObject = paletteScope === 'objek' && objects.length > 1;
+  const gPal = perObject ? null : buildPalette(data, labels, K0, flat, mergeDE);
+  const gIdx = perObject ? null : quantize(data, labels, flat, w, h, gPal, smooth);
 
   const margin = 2;
   const traced = objects.map((o) => {
     const x0 = Math.max(0, o.x - margin), y0 = Math.max(0, o.y - margin);
     const x1 = Math.min(w, o.x + o.w + margin), y1 = Math.min(h, o.y + o.h + margin);
     const cw = x1 - x0, ch = y1 - y0;
+    let pal = gPal, oidx = null;
+    if (perObject) {
+      const cd = new Uint8ClampedArray(cw * ch * 4), cl = new Int32Array(cw * ch), cf = new Uint8Array(cw * ch);
+      for (let y = 0; y < ch; y++) {
+        for (let x = 0; x < cw; x++) {
+          const p = (y + y0) * w + (x + x0), q = y * cw + x;
+          cd[q * 4] = data[p * 4]; cd[q * 4 + 1] = data[p * 4 + 1]; cd[q * 4 + 2] = data[p * 4 + 2]; cd[q * 4 + 3] = 255;
+          if (labels[p] === o.index) { cl[q] = 1; cf[q] = flat[p]; }
+        }
+      }
+      pal = buildPalette(cd, cl, K0, cf, mergeDE);
+      oidx = quantize(cd, cl, cf, cw, ch, pal, smooth);
+    }
+    const tracerPal = pal.map((c) => ({ r: c.r, g: c.g, b: c.b, a: 255 }));
+    tracerPal.push({ r: 0, g: 0, b: 0, a: 0 });
     const bi = borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal);
     // label per piksel pada resolusi kerja (-1 = latar / bukan objek ini)
     const lab = new Int16Array(cw * ch).fill(-1);
     for (let y = 0; y < ch; y++) {
       for (let x = 0; x < cw; x++) {
         const p = (y + y0) * w + (x + x0);
-        if (labels[p] === o.index && idx[p] >= 0) lab[y * cw + x] = bi.forced && bi.ring[y * cw + x] ? bi.index : idx[p];
+        const v = oidx ? oidx[y * cw + x] : gIdx[p];
+        if (labels[p] === o.index && v >= 0) lab[y * cw + x] = bi.forced && bi.ring[y * cw + x] ? bi.index : v;
       }
     }
     let paths;
     if (curveSmooth) {
       // naik resolusi: target sisi panjang ~1800 px, 2-3x, total <= 4 juta piksel
-      let f = Math.max(2, Math.min(3, Math.round(1800 / Math.max(cw, ch))));
+      let f = opts.upscale || Math.max(2, Math.min(3, Math.round(900 / Math.max(cw, ch))));
       while (f > 2 && cw * f * ch * f > 4e6) f--;
       smoothOuterRing(lab, cw, ch, pal.length);
       despeckle(lab, cw, ch, pal.length, 8);
@@ -747,8 +828,11 @@ export function traceImageData(imgd, opts = {}) {
       const art = clean(ImageTracer.imagedataToSVG({ width: cw, height: ch, data: cd }, { ...topts, pal: tracerPal, numberofcolors: tracerPal.length }));
       paths = [...base, ...art];
     }
-    return { o, x0, y0, cw, ch, paths: paths.join('\n') };
+    return { o, x0, y0, cw, ch, pal, paths: paths.join('\n') };
   });
+  const allPal = [];
+  const seenHex = new Set();
+  traced.forEach((t) => t.pal.forEach((c) => { const k = `${c.r},${c.g},${c.b}`; if (!seenHex.has(k)) { seenHex.add(k); allPal.push(c); } }));
 
   // SVG per objek: objek dipusatkan di kanvas berrasio
   const objSvgs = traced.map((t, i) => {
@@ -766,12 +850,17 @@ export function traceImageData(imgd, opts = {}) {
   const groups = traced.map((t, i) => `<g id="objek-${i + 1}" transform="translate(${t.x0} ${t.y0})">\n${t.paths}\n</g>`).join('\n');
   const svg = wrapSvg(`<g id="susunan" transform="translate(${fmt(L.offX)} ${fmt(L.offY)})">\n${groups}\n</g>`, L.W, L.H, artboardLong);
   const stats = analyzeSvg(svg, limits);
+  if (perObject) {
+    // Batas warna berlaku per file yang diunggah; tiap objek sudah dicek sendiri. Gabungan memang memuat semua palet.
+    stats.warnings = stats.warnings.filter((x) => !x.startsWith('Jumlah warna'));
+    if (objSvgs.some((ob) => ob.stats.colors > limits.maxColors)) stats.warnings.push(`Ada objek dengan warna melebihi ${limits.maxColors}. Turunkan jumlah warna.`);
+  }
   if (objects.length > 1 && removeBg && bg.ratio < 0.2) stats.warnings.push('Latar yang terbuang hanya ' + (bg.ratio * 100).toFixed(0) + '%. Naikkan toleransi latar bila masih ada sisa latar.');
 
   return {
     svg, stats, objects: objSvgs,
     bgRemovedRatio: removed / (w * h), bgInfo: bg.info,
-    palette: pal.map((c) => `#${[c.r, c.g, c.b].map((v) => v.toString(16).padStart(2, '0')).join('')}`),
+    palette: allPal.map((c) => `#${[c.r, c.g, c.b].map((v) => v.toString(16).padStart(2, '0')).join('')}`),
     layout: { W: L.W, H: L.H, originX: L.offX, originY: L.offY },
     width: w, height: h
   };
@@ -854,11 +943,23 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   for (let p = 0; p < flat.length; p++) if (flat[p]) flatN++;
   const flatFrac = flatN / fg;
 
-  const base = buildPalette(data, labels, 24, flat, MERGE_DE);
-  const natural = base.length;
-  const colors = Math.max(4, Math.min(limits.maxColors || 16, natural + 1));
-  const pal = natural > (limits.maxColors || 16) ? buildPalette(data, labels, colors, flat, MERGE_DE) : base;
-  const idx = quantize(data, labels, flat, w, h, pal, 1);
+  // Palet diukur per objek (sama seperti saat trace): lembar berisi banyak ilustrasi berbeda tidak boleh dinilai
+  // "gradasi" hanya karena satu palet bersama tidak cukup untuk semuanya.
+  const maxC = limits.maxColors || 16;
+  const idx = new Int16Array(w * h).fill(-1);
+  const pals = new Array(objs.length + 1);
+  let natural = 0;
+  for (const o of objs) {
+    const om = new Int32Array(w * h);
+    for (let p = 0; p < om.length; p++) if (labels[p] === o.index) om[p] = 1;
+    const base = buildPalette(data, om, 24, flat, MERGE_DE);
+    natural = Math.max(natural, base.length);
+    const pl = base.length > maxC ? buildPalette(data, om, maxC, flat, MERGE_DE) : base;
+    pals[o.index] = pl;
+    const qi = quantize(data, om, flat, w, h, pl, 1);
+    for (let p = 0; p < om.length; p++) if (om[p] && qi[p] >= 0) idx[p] = o.index * 32 + qi[p];
+  }
+  const colors = Math.max(4, Math.min(maxC, natural + 1));
   const hw = halfWidths(idx, w, h);
   const vals = [];
   for (let p = 0; p < hw.length; p++) if (idx[p] >= 0) vals.push(hw[p]);
@@ -880,7 +981,7 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
     const i = p * 4;
     rgb2lab(data[i], data[i + 1], data[i + 2], lb);
     let bd = Infinity;
-    for (const c of pal) { const dd = (lb[0] - c.lab[0]) ** 2 + (lb[1] - c.lab[1]) ** 2 + (lb[2] - c.lab[2]) ** 2; if (dd < bd) bd = dd; }
+    for (const c of pals[labels[p]] || []) { const dd = (lb[0] - c.lab[0]) ** 2 + (lb[1] - c.lab[1]) ** 2 + (lb[2] - c.lab[2]) ** 2; if (dd < bd) bd = dd; }
     const de = Math.sqrt(bd);
     errSum += de; errN++;
     if (de > 12) bad++;
@@ -890,16 +991,23 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
 
   // sisi kerja: setengah lebar goresan tipis pada resolusi kerja sebaiknya >= ~5 px (uji garpu: 1000 px menyatukan sinar tipis, 1400 masih bergelombang, 2000 tajam)
   const need = thinFrac < 0.08 ? 0 : 5 / Math.max(hwRel, 1e-4);
-  let edge = EDGE_CHOICES.find((e) => e >= need) || EDGE_CHOICES[EDGE_CHOICES.length - 1];
-  if (natLong < edge) edge = [...EDGE_CHOICES].reverse().find((e) => e <= natLong) || EDGE_CHOICES[0];
-  const fine = thinFrac >= 0.08 && hwRel * edge < 3.5;
+  // Tidak diturunkan ke pilihan di bawah ukuran asli: trace memakai min(1, sisi/asli), jadi 2000 pada gambar 1983 px berarti
+  // ukuran asli. Dulu dibulatkan ke 1400, padahal lembar berisi banyak ilustrasi kecil butuh setiap pikselnya.
+  const edge = EDGE_CHOICES.find((e) => e >= Math.min(need, natLong)) || EDGE_CHOICES[EDGE_CHOICES.length - 1];
+  const workLong = Math.min(edge, natLong);
+  const fine = thinFrac >= 0.08 && hwRel * workLong < 3.5;
+  // garis tepi gelap: piksel objek yang sangat gelap (garis kontur kartun)
+  let dark = 0;
+  for (let p = 0; p < labels.length; p++) if (labels[p]) { const i = p * 4; if (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2] < 60) dark++; }
+  const darkFrac = dark / fg;
 
   let profile = 'stiker';
   if (badFrac > 0.12 || fitErr > 6) profile = 'gradasi';
+  else if (darkFrac > 0.06 && thinFrac > 0.12) profile = 'ilustrasi-garis';
   else if (thinFrac > 0.18) profile = 'garis-tipis';
   const smoothness = fine ? 'detail' : 'seimbang';
 
-  reasons.push(profile === 'garis-tipis' ? `Goresan tipis dominan (${(thinFrac * 100).toFixed(0)}% piksel berada di goresan sempit)` : profile === 'gradasi' ? `Banyak gradasi (rata-rata selisih ke palet ${fitErr.toFixed(1)} dE, ${(badFrac * 100).toFixed(0)}% piksel menyimpang jauh)` : `Bentuk tebal dan warna datar (selisih ke palet ${fitErr.toFixed(1)} dE)`);
+  reasons.push(profile === 'ilustrasi-garis' ? `Ilustrasi bergaris tepi gelap (${(darkFrac * 100).toFixed(0)}% piksel garis kontur)` : profile === 'garis-tipis' ? `Goresan tipis dominan (${(thinFrac * 100).toFixed(0)}% piksel berada di goresan sempit)` : profile === 'gradasi' ? `Banyak gradasi (rata-rata selisih ke palet ${fitErr.toFixed(1)} dE, ${(badFrac * 100).toFixed(0)}% piksel menyimpang jauh)` : `Bentuk tebal dan warna datar (selisih ke palet ${fitErr.toFixed(1)} dE)`);
   reasons.push(`${natural} warna sungguhan setelah warna mirip digabung`);
   if (objs.length > 1) reasons.push(`${objs.length} objek terpisah`);
   if (profile === 'gradasi') warnings.push('Gambar banyak gradasi/painterly; trace solid-fill akan tampak berbeda dari aslinya. Hasilnya mungkin kurang layak untuk Adobe Stock vector.');
@@ -909,7 +1017,7 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   return {
     profile,
     settings: { colors, edge, smoothness, bgTol, removeBg: bg.ratio >= 0.02, shadow: true },
-    metrics: { flatFrac: +flatFrac.toFixed(3), thinFrac: +thinFrac.toFixed(3), hwThin, fitErr: +fitErr.toFixed(2), badFrac: +badFrac.toFixed(3), naturalColors: natural, objects: objs.length, bgNoise: noise, bgRatio: +bg.ratio.toFixed(3) },
+    metrics: { flatFrac: +flatFrac.toFixed(3), thinFrac: +thinFrac.toFixed(3), hwThin, fitErr: +fitErr.toFixed(2), badFrac: +badFrac.toFixed(3), darkFrac: +darkFrac.toFixed(3), naturalColors: natural, objects: objs.length, bgNoise: noise, bgRatio: +bg.ratio.toFixed(3) },
     reasons, warnings
   };
 }

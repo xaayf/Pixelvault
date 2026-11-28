@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import GlassSelect from './GlassSelect.jsx';
-import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2 } from 'lucide-react';
+import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, Image as ImageIcon } from 'lucide-react';
+import BatchTrace from './BatchTrace.jsx';
+import SvgSplit from './SvgSplit.jsx';
 import { DETAIL_LEVELS, SMOOTHNESS, RATIOS, DEFAULT_LIMITS, meanAbsDiff } from './vectorize.js';
 import { makeZip } from './zip.js';
 
 const EDGES = [1000, 1400, 2000];
+const PROFILE_LABEL = { 'garis-tipis': 'Garis tipis', gradasi: 'Gradasi / painterly', stiker: 'Stiker / bentuk tebal', 'ilustrasi-garis': 'Ilustrasi bergaris tepi' };
 const CHECKER = {
   backgroundImage:
     'linear-gradient(45deg,#8883 25%,transparent 25%),linear-gradient(-45deg,#8883 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#8883 75%),linear-gradient(-45deg,transparent 75%,#8883 75%)',
@@ -31,7 +34,7 @@ const saveBlob = (blob, name) => {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 };
 
-export default function VectorTrace({ imageUrl, baseName, isDark }) {
+function SingleTrace({ imageUrl, baseName, isDark }) {
   const [ownUrl, setOwnUrl] = useState('');
   const [ownName, setOwnName] = useState('');
   const [colors, setColors] = useState(14);
@@ -220,17 +223,15 @@ export default function VectorTrace({ imageUrl, baseName, isDark }) {
     saveBlob(makeZip(files), `${name}_svg.zip`);
   };
 
-  const panel = isDark ? 'bg-slate-900/80 border-white/10' : 'bg-white border-slate-200';
   const sub = isDark ? 'text-slate-400' : 'text-slate-500';
   const field = `w-full rounded-lg border px-2 py-2 text-xs ${isDark ? 'bg-slate-950 border-white/10' : 'bg-slate-50 border-slate-200'}`;
   const chip = (ok) => `px-2 py-0.5 rounded-full text-[10px] font-mono border ${ok ? 'border-emerald-500/40 text-emerald-400' : 'border-amber-500/40 text-amber-400'}`;
 
   return (
-    <div className={`p-4 sm:p-5 rounded-2xl border ${panel} backdrop-blur-xl space-y-4`}>
+    <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-bold flex items-center gap-2"><Shapes className="w-4 h-4 text-cyan-400" /> Auto-Trace ke SVG (Adobe Stock Vector)</h2>
-          <p className={`text-[11px] leading-relaxed mt-1 ${sub}`}>
+          <p className={`text-[11px] leading-relaxed ${sub}`}>
             Untuk gambar datar warna solid (stiker/ilustrasi flat) di latar polos atau bergradasi lembut, satu objek atau banyak objek. Latar dan bayangan dibuang otomatis, tiap objek jadi SVG sendiri plus satu SVG gabungan. Gambar painterly atau penuh gradasi tidak cocok.
           </p>
         </div>
@@ -251,7 +252,7 @@ export default function VectorTrace({ imageUrl, baseName, isDark }) {
                 Pengaturan otomatis
                 {analysis?.profile && !analyzing && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-medium border border-cyan-500/30 text-cyan-300">
-                    {analysis.profile === 'garis-tipis' ? 'Garis tipis' : analysis.profile === 'gradasi' ? 'Gradasi / painterly' : 'Stiker / bentuk tebal'}
+                    {PROFILE_LABEL[analysis.profile] || analysis.profile}
                   </span>
                 )}
               </div>
@@ -289,10 +290,12 @@ export default function VectorTrace({ imageUrl, baseName, isDark }) {
               <span className={sub}>Jumlah warna: {colors}</span>
               <input type="range" min={4} max={24} value={colors} onChange={(e) => man(setColors)(+e.target.value)} className="w-full" />
             </label>
-            <label className="text-[11px] space-y-1">
-              <span className={sub}>Detail (hanya untuk mode lama)</span>
-              <GlassSelect isDark={isDark} ariaLabel="Detail" value={detail} onChange={man(setDetail)} options={Object.entries(DETAIL_LEVELS).map(([k, v]) => ({ value: k, label: v.label }))} />
-            </label>
+            {smoothness === 'tangga' && (
+              <label className="text-[11px] space-y-1">
+                <span className={sub}>Detail mode lama</span>
+                <GlassSelect isDark={isDark} ariaLabel="Detail" value={detail} onChange={man(setDetail)} options={Object.entries(DETAIL_LEVELS).map(([k, v]) => ({ value: k, label: v.label }))} />
+              </label>
+            )}
             <label className="text-[11px] space-y-1">
               <span className={sub}>Sisi terpanjang kerja</span>
               <GlassSelect isDark={isDark} ariaLabel="Sisi terpanjang kerja" value={edge} onChange={(v) => man(setEdge)(+v)} options={EDGES.map((v) => ({ value: v, label: `${v}px${analysis?.settings?.edge === v ? ' (disarankan)' : ''}` }))} />
@@ -386,6 +389,34 @@ export default function VectorTrace({ imageUrl, baseName, isDark }) {
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+const MODES = [
+  { key: 'satu', label: 'Satu gambar', icon: ImageIcon },
+  { key: 'batch', label: 'Batch PNG', icon: Layers },
+  { key: 'pecah', label: 'Pecah SVG', icon: Scissors }
+];
+
+// Tab Auto-Trace: tiga mode. Semua mode tetap terpasang (disembunyikan saja) supaya hasil dan antrean tidak hilang saat pindah mode.
+export default function VectorTrace({ imageUrl, baseName, isDark }) {
+  const [mode, setMode] = useState('satu');
+  const panel = isDark ? 'bg-slate-900/80 border-white/10' : 'bg-white border-slate-200';
+  return (
+    <div className={`p-4 sm:p-5 rounded-2xl border ${panel} backdrop-blur-xl space-y-4`}>
+      <h2 className="text-base font-bold flex items-center gap-2"><Shapes className="w-4 h-4 text-cyan-400" /> Auto-Trace ke SVG (Adobe Stock Vector)</h2>
+      <div role="tablist" aria-label="Mode Auto-Trace" className={`grid grid-cols-3 gap-1 p-1 rounded-xl border ${isDark ? 'border-white/10 bg-white/[0.04]' : 'border-slate-200 bg-slate-100'}`}>
+        {MODES.map((m) => (
+          <button key={m.key} role="tab" aria-selected={mode === m.key} onClick={() => setMode(m.key)}
+            className={`min-h-[40px] rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${mode === m.key ? 'bg-gradient-to-r from-cyan-500/80 to-indigo-500/80 text-white' : isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+            <m.icon className="w-3.5 h-3.5" />{m.label}
+          </button>
+        ))}
+      </div>
+      <div hidden={mode !== 'satu'}><SingleTrace imageUrl={imageUrl} baseName={baseName} isDark={isDark} /></div>
+      <div hidden={mode !== 'batch'}><BatchTrace isDark={isDark} /></div>
+      <div hidden={mode !== 'pecah'}><SvgSplit isDark={isDark} /></div>
     </div>
   );
 }

@@ -3,79 +3,104 @@
 // tajam -> cocokkan Bezier kubik dengan toleransi tertentu. Hasilnya kurva halus dengan sedikit node, bukan tangga piksel.
 
 // ---------- marching squares ----------
+// Versi cepat: tanpa closure per sel, segmen disimpan di typed array, dan tiap kunci sisi menyimpan dua slot segmen
+// (tiap kunci sisi dipakai tepat oleh dua segmen pada kontur tertutup) sehingga perangkaian loop tidak butuh Map.
+let SLOT = new Int32Array(0);
+let BITS = new Uint8Array(0);
 export function marchContours(field, W, H, level = 0.5) {
-  const val = (x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : field[y * W + x]);
   const PW = W + 2;
-  const hkey = (x, y) => (y + 1) * PW + (x + 1);
   const base = PW * (H + 2);
-  const vkey = (x, y) => base + (y + 1) * PW + (x + 1);
-  const segs = []; // {a,b,p:[x,y],q:[x,y]}
-  const addSeg = (ka, pa, kb, pb) => { segs.push({ a: ka, b: kb, p: pa, q: pb }); };
+  let cap = 1024, n = 0;
+  let SA = new Int32Array(cap), SB = new Int32Array(cap), SP = new Float32Array(cap * 4);
+  // buffer slot dipakai ulang antar panggilan (alokasi + fill puluhan MB per lapisan dulu jadi bagian terlambat)
+  if (SLOT.length < base * 4) { SLOT = new Int32Array(base * 4); SLOT.fill(-1); }
+  const slot = SLOT;
+  const push = (ka, ax, ay, kb, bx, by) => {
+    if (n === cap) {
+      cap *= 2;
+      const a = new Int32Array(cap); a.set(SA); SA = a;
+      const b = new Int32Array(cap); b.set(SB); SB = b;
+      const c = new Float32Array(cap * 4); c.set(SP); SP = c;
+    }
+    SA[n] = ka; SB[n] = kb; SP[n * 4] = ax; SP[n * 4 + 1] = ay; SP[n * 4 + 2] = bx; SP[n * 4 + 3] = by;
+    for (const k of [ka, kb]) { if (slot[k * 2] < 0) slot[k * 2] = n; else slot[k * 2 + 1] = n; }
+    n++;
+  };
+  const ip = (v0, v1) => (v1 === v0 ? 0.5 : (level - v0) / (v1 - v0));
+  const at = (x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : field[y * W + x]);
+  const cell = (cx, cy, code) => {
+    const tl = at(cx, cy), tr = at(cx + 1, cy), br = at(cx + 1, cy + 1), bl = at(cx, cy + 1);
+    // kunci sisi: atas/bawah = horizontal, kiri/kanan = vertikal
+    const kT = (cy + 1) * PW + (cx + 1), kB = (cy + 2) * PW + (cx + 1);
+    const kL = base + (cy + 1) * PW + (cx + 1), kR = base + (cy + 1) * PW + (cx + 2);
+    const Tx = cx + ip(tl, tr), Bx = cx + ip(bl, br), Ly = cy + ip(tl, bl), Ry = cy + ip(tr, br), By = cy + 1;
+    const TL = () => push(kT, Tx, cy, kL, cx, Ly), TR = () => push(kT, Tx, cy, kR, cx + 1, Ry);
+    const LR = () => push(kL, cx, Ly, kR, cx + 1, Ry), RB = () => push(kR, cx + 1, Ry, kB, Bx, By);
+    const TB = () => push(kT, Tx, cy, kB, Bx, By), LB = () => push(kL, cx, Ly, kB, Bx, By);
+    switch (code) {
+      case 1: case 14: TL(); break;
+      case 2: case 13: TR(); break;
+      case 3: case 12: LR(); break;
+      case 4: case 11: RB(); break;
+      case 6: case 9: TB(); break;
+      case 7: case 8: LB(); break;
+      case 5: if ((tl + tr + br + bl) / 4 >= level) { TR(); LB(); } else { TL(); RB(); } break;
+      case 10: if ((tl + tr + br + bl) / 4 >= level) { TL(); RB(); } else { TR(); LB(); } break;
+      default: break;
+    }
+  };
+  // ambang ke bit sekali, lalu sel interior dihitung tanpa cek batas; baris yang seragam (semua di bawah/di atas level
+  // bersama baris berikutnya) dilewati utuh.
+  const bits = BITS.length >= W * H ? BITS : (BITS = new Uint8Array(W * H));
+  const rowOnes = new Int32Array(H);
+  for (let y = 0; y < H; y++) {
+    let c = 0;
+    const o = y * W;
+    for (let x = 0; x < W; x++) { const v = field[o + x] >= level ? 1 : 0; bits[o + x] = v; c += v; }
+    rowOnes[y] = c;
+  }
+  const codeAt = (cx, cy) => {
+    const b = (x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : bits[y * W + x]);
+    return b(cx, cy) | (b(cx + 1, cy) << 1) | (b(cx + 1, cy + 1) << 2) | (b(cx, cy + 1) << 3);
+  };
   for (let cy = -1; cy < H; cy++) {
-    for (let cx = -1; cx < W; cx++) {
-      const tl = val(cx, cy), tr = val(cx + 1, cy), br = val(cx + 1, cy + 1), bl = val(cx, cy + 1);
-      const code = (tl >= level ? 1 : 0) | (tr >= level ? 2 : 0) | (br >= level ? 4 : 0) | (bl >= level ? 8 : 0);
-      if (code === 0 || code === 15) continue;
-      const interp = (v0, v1) => (v1 === v0 ? 0.5 : (level - v0) / (v1 - v0));
-      const top = () => [hkey(cx, cy), [cx + interp(tl, tr), cy]];
-      const bottom = () => [hkey(cx, cy + 1), [cx + interp(bl, br), cy + 1]];
-      const left = () => [vkey(cx, cy), [cx, cy + interp(tl, bl)]];
-      const right = () => [vkey(cx + 1, cy), [cx + 1, cy + interp(tr, br)]];
-      const pair = (e1, e2) => { const A = e1(), B = e2(); addSeg(A[0], A[1], B[0], B[1]); };
-      switch (code) {
-        case 1: pair(top, left); break;
-        case 2: pair(top, right); break;
-        case 3: pair(left, right); break;
-        case 4: pair(right, bottom); break;
-        case 5: {
-          const c = (tl + tr + br + bl) / 4 >= level;
-          if (c) { pair(top, right); pair(left, bottom); } else { pair(top, left); pair(right, bottom); }
-          break;
-        }
-        case 6: pair(top, bottom); break;
-        case 7: pair(left, bottom); break;
-        case 8: pair(bottom, left); break;
-        case 9: pair(top, bottom); break;
-        case 10: {
-          const c = (tl + tr + br + bl) / 4 >= level;
-          if (c) { pair(top, left); pair(right, bottom); } else { pair(top, right); pair(left, bottom); }
-          break;
-        }
-        case 11: pair(right, bottom); break;
-        case 12: pair(left, right); break;
-        case 13: pair(top, right); break;
-        case 14: pair(top, left); break;
-        default: break;
-      }
+    const edgeRow = cy < 0 || cy >= H - 1;
+    if (edgeRow) {
+      for (let cx = -1; cx < W; cx++) { const code = codeAt(cx, cy); if (code !== 0 && code !== 15) cell(cx, cy, code); }
+      continue;
+    }
+    // sel tepi kiri/kanan
+    let code = codeAt(-1, cy); if (code !== 0 && code !== 15) cell(-1, cy, code);
+    code = codeAt(W - 1, cy); if (code !== 0 && code !== 15) cell(W - 1, cy, code);
+    const a = rowOnes[cy], b2 = rowOnes[cy + 1];
+    if ((a === 0 && b2 === 0) || (a === W && b2 === W)) continue;
+    const o = cy * W;
+    for (let cx = 0; cx < W - 1; cx++) {
+      const i = o + cx;
+      const c = bits[i] | (bits[i + 1] << 1) | (bits[i + W + 1] << 2) | (bits[i + W] << 3);
+      if (c !== 0 && c !== 15) cell(cx, cy, c);
     }
   }
-  // rangkai segmen jadi loop tanpa arah (tiap kunci sisi dipakai tepat dua segmen). Arah tidak dipakai: path memakai
-  // fill-rule evenodd, jadi lubang dan bagian luar tetap benar.
-  const at = new Map();
-  segs.forEach((s, i) => {
-    for (const k of [s.a, s.b]) { const l = at.get(k); if (l) l.push(i); else at.set(k, [i]); }
-  });
-  const used = new Uint8Array(segs.length);
+  // rangkai segmen jadi loop tanpa arah. Arah tidak dipakai: path memakai fill-rule evenodd.
+  const used = new Uint8Array(n);
   const loops = [];
-  for (let i = 0; i < segs.length; i++) {
+  for (let i = 0; i < n; i++) {
     if (used[i]) continue;
     const loop = [];
-    let cur = i;
-    let key = segs[i].a; // titik awal loop; kita bergerak dari a ke b
+    let cur = i, key = SA[i];
     const startKey = key;
     while (cur !== -1 && !used[cur]) {
       used[cur] = 1;
-      const s = segs[cur];
-      const forward = s.a === key;
-      loop.push(forward ? s.p : s.q);
-      key = forward ? s.b : s.a;
+      const fwd = SA[cur] === key;
+      loop.push(fwd ? [SP[cur * 4], SP[cur * 4 + 1]] : [SP[cur * 4 + 2], SP[cur * 4 + 3]]);
+      key = fwd ? SB[cur] : SA[cur];
       if (key === startKey) break;
-      const cand = at.get(key);
-      cur = -1;
-      if (cand) for (const k of cand) if (!used[k]) { cur = k; break; }
+      const s0 = slot[key * 2], s1 = slot[key * 2 + 1];
+      cur = s0 >= 0 && !used[s0] ? s0 : s1 >= 0 && !used[s1] ? s1 : -1;
     }
     if (loop.length >= 4) loops.push(loop);
   }
+  for (let i = 0; i < n; i++) { slot[SA[i] * 2] = -1; slot[SA[i] * 2 + 1] = -1; slot[SB[i] * 2] = -1; slot[SB[i] * 2 + 1] = -1; }
   return loops;
 }
 
