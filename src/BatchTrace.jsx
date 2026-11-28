@@ -64,7 +64,7 @@ export default function BatchTrace({ isDark }) {
       if (stopRef.current) { patch(it.id, { status: 'batal' }); continue; }
       try {
         const img = await loadImage(it.url);
-        let settings = { colors, edge, smoothness, removeBg, bgTol: 8, shadow: true };
+        let settings = { colors, edge, smoothness, removeBg, bgTol: 8, shadow: true, holes: false };
         let profile = null;
         if (auto) {
           patch(it.id, { status: 'analisis', error: '' });

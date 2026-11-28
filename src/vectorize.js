@@ -65,7 +65,7 @@ function lab2rgb(L, a, b) {
 // + toleransi) dan tidak lebih gelap dari tepi lebih dari toleransi bayangan. Dengan begitu latar krem/abu bergradasi
 // (vignette) dan bayangan lembut ikut terbuang, sedangkan tepi stiker yang berwarna (krem kemerahan) dan garis tepi
 // gelap tetap tinggal. Tidak mengasumsikan latar putih murni.
-export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
+export function detectBackground(imgd, { tol = 8, shadow = true, holes = false } = {}) {
   const { width: w, height: h, data } = imgd;
   const chromaOf = (i) => Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
   const lumOf = (i) => 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
@@ -82,10 +82,14 @@ export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
   // jalur gradasi lembut di bawah (perubahan kecil per piksel), sedangkan bidang abu terang bertepi tajam (trotoar di ujung
   // panel ilustrasi) tidak ikut terbuang. Dulu -30, yang memakan trotoar abu muda (lum ~222) pada panel tanpa garis tepi.
   const lumThr = pct(ls, 0.05) - (shadow ? 14 : 6);
+  // Batas atas kecerahan: pada latar gelap (navy) teks/kartu putih juga berkroma rendah, dan tanpa batas ini ikut dianggap
+  // latar lalu hilang. Pada latar putih p95 ~255 jadi batas ini tidak berpengaruh.
+  const lumHi = pct(ls, 0.95) + tol + 6;
   const isBg = (p) => {
     const i = p * 4;
     if (data[i + 3] === 0) return true;
-    return chromaOf(i) <= chromaThr && lumOf(i) >= lumThr;
+    const l = lumOf(i);
+    return chromaOf(i) <= chromaThr && l >= lumThr && l <= lumHi;
   };
   // Bayangan lembut: boleh dilewati kalau perubahannya per piksel sangat kecil (gradasi mulus), selama tidak terlalu gelap
   // dan tidak terlalu berwarna. Tepi tajam (batas stiker) menghentikan aliran.
@@ -123,12 +127,74 @@ export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
     const x = p % w, y = (p / w) | 0;
     push(x + 1, y, p); push(x - 1, y, p); push(x, y + 1, p); push(x, y - 1, p);
   }
-  return { mask, ratio: n / (w * h), info: { chromaThr: +chromaThr.toFixed(1), lumThr: +lumThr.toFixed(1) } };
+  // Lubang sewarna latar yang tertutup objek (segitiga di dalam huruf A, kartu kosong di dalam bingkai) ikut dibuang bila
+  // diminta. Hanya komponen yang cukup besar, supaya bintik kecil sewarna latar di dalam gambar tidak berlubang.
+  // Tinta di atas kertas: bidang sewarna latar yang dikelilingi bidang terang netral (kartu/kertas) yang jauh lebih luas
+  // (>= 20x) adalah tulisan atau gambar gelap di atas kartu, bukan lubang. Lubang huruf (counter) dikelilingi goresan
+  // tipis yang luasnya hanya beberapa kali lubangnya, jadi tetap dibuang.
+  const paper = (i) => chromaOf(i) < 40 && lumOf(i) > 170;
+  const stamp = new Int32Array(w * h);
+  const pstack = new Int32Array(w * h);
+  let stampId = 0;
+  const onPaper = (comp) => {
+    stampId++;
+    const inComp = stampId * 2, inPaper = stampId * 2 + 1;
+    for (const p of comp) stamp[p] = inComp;
+    let ring = 0, light = 0, top = 0;
+    for (const p of comp) {
+      const x = p % w, y = (p / w) | 0;
+      const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
+      for (const q of nb) {
+        if (q < 0 || stamp[q] === inComp || stamp[q] === inPaper) continue;
+        // lewati 2 px antialias ke arah luar
+        const qx = q % w, qy = (q / w) | 0, dx = qx - x, dy = qy - y;
+        let r = q;
+        for (let k = 0; k < 2; k++) { const rx = (r % w) + dx, ry = ((r / w) | 0) + dy; if (rx < 0 || ry < 0 || rx >= w || ry >= h) break; r = ry * w + rx; }
+        ring++;
+        if (paper(r * 4) && stamp[r] !== inPaper) { light++; stamp[r] = inPaper; pstack[top++] = r; }
+        else if (paper(r * 4)) light++;
+      }
+    }
+    if (!ring || light < 0.6 * ring) return false;
+    const need = comp.length * 20;
+    let area = top;
+    while (top > 0 && area < need) {
+      const p = pstack[--top];
+      const x = p % w, y = (p / w) | 0;
+      const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
+      for (const q of nb) if (q >= 0 && stamp[q] !== inPaper && stamp[q] !== inComp && paper(q * 4)) { stamp[q] = inPaper; pstack[top++] = q; area++; }
+    }
+    return area >= need;
+  };
+  if (holes) {
+    const minHole = Math.max(30, w * h * 0.00002);
+    const seen = new Uint8Array(w * h);
+    const comp = [];
+    for (let s0 = 0; s0 < w * h; s0++) {
+      if (mask[s0] || seen[s0] || !isBg(s0)) continue;
+      comp.length = 0;
+      let top = 0;
+      stack[top++] = s0; seen[s0] = 1;
+      while (top > 0) {
+        const p = stack[--top];
+        comp.push(p);
+        const x = p % w, y = (p / w) | 0;
+        const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
+        for (const q of nb) if (q >= 0 && !seen[q] && !mask[q] && isBg(q)) { seen[q] = 1; stack[top++] = q; }
+      }
+      if (comp.length < minHole) continue;
+      if (onPaper(comp)) continue;
+      for (const p of comp) mask[p] = 1;
+      n += comp.length;
+    }
+  }
+  const bgLum = ls[ls.length >> 1];
+  return { mask, ratio: n / (w * h), info: { chromaThr: +chromaThr.toFixed(1), lumThr: +lumThr.toFixed(1), bgLum: +bgLum.toFixed(1) } };
 }
 
 // ---------- pisah objek ----------
 // Komponen terhubung dari piksel non-latar (setelah dilasi kecil agar celah sempit tidak memecah satu objek).
-export function separateObjects(bgMask, w, h, { minRel = 0.01, minAbs = 120, dilate = 0 } = {}) {
+export function separateObjects(bgMask, w, h, { minRel = 0.002, minAbs = 40, dilate = 0 } = {}) {
   const r = dilate > 0 ? Math.round(dilate) : Math.max(1, Math.round(Math.max(w, h) / 350));
   const fg = new Uint8Array(w * h);
   for (let p = 0; p < fg.length; p++) fg[p] = bgMask[p] ? 0 : 1;
@@ -737,7 +803,7 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
 export function traceImageData(imgd, opts = {}) {
   const {
     colors = 14, detail = 'sedang', removeBg = true, bgTol = 8, shadow = true, ratio = 'asli', marginRel = 0.06,
-    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek'
+    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false
   } = opts;
   const { width: w, height: h, data } = imgd;
   const lvl = DETAIL_LEVELS[detail] || DETAIL_LEVELS.sedang;
@@ -746,7 +812,7 @@ export function traceImageData(imgd, opts = {}) {
   const ratioVal = (RATIOS[ratio] || RATIOS.asli).value;
 
   let bg = { mask: new Uint8Array(w * h), ratio: 0, info: null };
-  if (removeBg) bg = detectBackground(imgd, { tol: bgTol, shadow });
+  if (removeBg) bg = detectBackground(imgd, { tol: bgTol, shadow, holes });
   const sep = separateObjects(bg.mask, w, h);
   let objects = sep.objects;
   let labels = sep.labels;
@@ -763,7 +829,8 @@ export function traceImageData(imgd, opts = {}) {
   // Palet bersama (semua objek satu palet) atau per objek. Per objek = tiap objek dapat warnanya sendiri (kulit, tomat,
   // genteng merah tidak hilang karena palet dipakai bersama 10 ilustrasi); SVG gabungan lalu memuat gabungan semua palet.
   const perObject = paletteScope === 'objek' && objects.length > 1;
-  const gPal = perObject ? null : buildPalette(data, labels, K0, flat, mergeDE);
+  let gPal = perObject ? null : buildPalette(data, labels, K0, flat, mergeDE);
+  if (gPal && !gPal.length) gPal = buildPalette(data, labels, K0, null, mergeDE);
   const gIdx = perObject ? null : quantize(data, labels, flat, w, h, gPal, smooth);
 
   const margin = 2;
@@ -782,6 +849,8 @@ export function traceImageData(imgd, opts = {}) {
         }
       }
       pal = buildPalette(cd, cl, K0, cf, mergeDE);
+      // objek tipis (teks kecil, garis) bisa tanpa piksel datar sama sekali: ambil palet dari semua pikselnya
+      if (!pal.length) pal = buildPalette(cd, cl, K0, null, mergeDE);
       oidx = quantize(cd, cl, cf, cw, ch, pal, smooth);
     }
     const tracerPal = pal.map((c) => ({ r: c.r, g: c.g, b: c.b, a: 255 }));
@@ -930,7 +999,11 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   cs.sort((a, b) => a - b);
   const noise = cs[Math.floor(cs.length * 0.95)] - cs[Math.floor(cs.length * 0.5)];
   const bgTol = Math.max(8, Math.min(20, Math.round(8 + noise * 0.6)));
-  const bg = detectBackground(sm, { tol: bgTol, shadow: true });
+  const bg0 = detectBackground(sm, { tol: bgTol, shadow: true });
+  // Latar gelap = lembar logo/presentasi: lubang sewarna latar (dalam huruf, kartu kosong) hampir selalu memang lubang.
+  // Latar terang = stiker/clipart: isian putih di dalam gambar (baju, badan tas) biasanya memang putih, jadi tetap.
+  const holes = !!bg0.info && bg0.info.bgLum < 110;
+  const bg = holes ? detectBackground(sm, { tol: bgTol, shadow: true, holes: true }) : bg0;
   const sep = separateObjects(bg.mask, w, h);
   let labels = sep.labels, objs = sep.objects;
   if (objs.length === 0) { labels = new Int32Array(w * h).fill(1); objs = [{ index: 1, area: w * h, x: 0, y: 0, w, h }]; }
@@ -1010,13 +1083,14 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   reasons.push(profile === 'ilustrasi-garis' ? `Ilustrasi bergaris tepi gelap (${(darkFrac * 100).toFixed(0)}% piksel garis kontur)` : profile === 'garis-tipis' ? `Goresan tipis dominan (${(thinFrac * 100).toFixed(0)}% piksel berada di goresan sempit)` : profile === 'gradasi' ? `Banyak gradasi (rata-rata selisih ke palet ${fitErr.toFixed(1)} dE, ${(badFrac * 100).toFixed(0)}% piksel menyimpang jauh)` : `Bentuk tebal dan warna datar (selisih ke palet ${fitErr.toFixed(1)} dE)`);
   reasons.push(`${natural} warna sungguhan setelah warna mirip digabung`);
   if (objs.length > 1) reasons.push(`${objs.length} objek terpisah`);
+  if (holes) reasons.push('latar gelap: lubang sewarna latar ikut dibuang');
   if (profile === 'gradasi') warnings.push('Gambar banyak gradasi/painterly; trace solid-fill akan tampak berbeda dari aslinya. Hasilnya mungkin kurang layak untuk Adobe Stock vector.');
   if (natural > (limits.maxColors || 16)) warnings.push(`Warna sungguhan (${natural}) melebihi batas ${limits.maxColors}; sebagian digabung.`);
   if (bg.ratio < 0.02) warnings.push('Latar polos tidak terdeteksi; seluruh gambar dianggap satu objek.');
 
   return {
     profile,
-    settings: { colors, edge, smoothness, bgTol, removeBg: bg.ratio >= 0.02, shadow: true },
+    settings: { colors, edge, smoothness, bgTol, removeBg: bg.ratio >= 0.02, shadow: true, holes },
     metrics: { flatFrac: +flatFrac.toFixed(3), thinFrac: +thinFrac.toFixed(3), hwThin, fitErr: +fitErr.toFixed(2), badFrac: +badFrac.toFixed(3), darkFrac: +darkFrac.toFixed(3), naturalColors: natural, objects: objs.length, bgNoise: noise, bgRatio: +bg.ratio.toFixed(3) },
     reasons, warnings
   };

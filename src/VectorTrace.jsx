@@ -42,6 +42,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const [removeBg, setRemoveBg] = useState(true);
   const [bgTol, setBgTol] = useState(8);
   const [shadow, setShadow] = useState(true);
+  const [holes, setHoles] = useState(false);
   const [ratio, setRatio] = useState('asli');
   const [smoothness, setSmoothness] = useState('seimbang');
   const [edge, setEdge] = useState(1400);
@@ -64,7 +65,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   // Deteksi otomatis: ukur karakter gambar (sisi pendek 800 px) lalu isi pengaturan. Mengubah kontrol manual mematikan mode otomatis.
   const applySettings = (st) => {
     if (!st) return;
-    setColors(st.colors); setEdge(st.edge); setSmoothness(st.smoothness); setBgTol(st.bgTol); setRemoveBg(st.removeBg); setShadow(st.shadow);
+    setColors(st.colors); setEdge(st.edge); setSmoothness(st.smoothness); setBgTol(st.bgTol); setRemoveBg(st.removeBg); setShadow(st.shadow); setHoles(!!st.holes);
   };
   const autoRef = useRef(true);
   useEffect(() => { autoRef.current = auto; }, [auto]);
@@ -143,7 +144,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
         worker.onmessage = (ev) => (ev.data.ok ? res(ev.data) : rej(new Error(ev.data.error)));
         worker.onerror = (ev) => rej(new Error(ev.message || 'Worker gagal'));
         const copy = src.data.buffer.slice(0);
-        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
+        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
       });
       worker.terminate();
       workerRef.current = null;
@@ -315,6 +316,10 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${removeBg ? '' : 'opacity-40'}`}>
               <input type="checkbox" checked={shadow} disabled={!removeBg} onChange={(e) => man(setShadow)(e.target.checked)} className="w-5 h-5" />
               <span>Buang bayangan lembut</span>
+            </label>
+            <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${removeBg ? '' : 'opacity-40'}`}>
+              <input type="checkbox" checked={holes} disabled={!removeBg} onChange={(e) => man(setHoles)(e.target.checked)} className="w-5 h-5" />
+              <span>Buang lubang sewarna latar (dalam huruf/logo)</span>
             </label>
             <label className={`text-[11px] space-y-1 ${removeBg ? '' : 'opacity-40'}`}>
               <span className={sub}>Toleransi latar: {bgTol}</span>
