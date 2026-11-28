@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import GlassSelect from './GlassSelect.jsx';
-import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, Image as ImageIcon } from 'lucide-react';
+import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, Image as ImageIcon, MousePointerClick, Undo2 } from 'lucide-react';
 import BatchTrace from './BatchTrace.jsx';
 import SvgSplit from './SvgSplit.jsx';
 import { DETAIL_LEVELS, SMOOTHNESS, RATIOS, DEFAULT_LIMITS, meanAbsDiff } from './vectorize.js';
@@ -56,6 +56,10 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const [auto, setAuto] = useState(true);
   const [analysis, setAnalysis] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
+  // Ketukan di pratinjau: tiap titik membalik satu bidang sewarna latar (lubang putih di bawah bus/bangku dibuang,
+  // bidang yang ikut terbuang dikembalikan). Disimpan sebagai pecahan ukuran gambar kerja supaya tetap berlaku bila sisi kerja diganti.
+  const [seeds, setSeeds] = useState([]);
+  const [tapMode, setTapMode] = useState(false);
   const workerRef = useRef(null);
   const reqRef = useRef(0);
 
@@ -63,7 +67,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const name = (ownUrl ? ownName : baseName) || 'trace';
 
   useEffect(() => () => { workerRef.current?.terminate(); if (ownUrl) URL.revokeObjectURL(ownUrl); }, []); // eslint-disable-line
-  useEffect(() => { setResult(null); setError(''); setAuto(true); }, [srcUrl]);
+  useEffect(() => { setResult(null); setError(''); setAuto(true); setSeeds([]); setTapMode(false); }, [srcUrl]);
   // Deteksi otomatis: ukur karakter gambar (sisi pendek 800 px) lalu isi pengaturan. Mengubah kontrol manual mematikan mode otomatis.
   const applySettings = (st) => {
     if (!st) return;
@@ -119,7 +123,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
     e.target.value = '';
   };
 
-  const run = async () => {
+  const run = async (seedList = seeds) => {
     if (!srcUrl || busy) return;
     setBusy(true);
     setError('');
@@ -146,7 +150,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
         worker.onmessage = (ev) => (ev.data.ok ? res(ev.data) : rej(new Error(ev.data.error)));
         worker.onerror = (ev) => rej(new Error(ev.message || 'Worker gagal'));
         const copy = src.data.buffer.slice(0);
-        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, gradient, lineUniform, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
+        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, gradient, lineUniform, ratio, smoothness, bgSeeds: seedList, limits: { maxNodes, maxColors } } }, [copy]);
       });
       worker.terminate();
       workerRef.current = null;
@@ -204,6 +208,27 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
     if (result.diff != null && result.diff > 0.09) w.push(`Hasil menyimpang ${(result.diff * 100).toFixed(1)}% dari gambar asli. Naikkan jumlah warna atau detail.`);
     return w;
   }, [result]);
+
+  const onPreviewTap = (e) => {
+    if (!tapMode || !result || busy) return;
+    const img = e.currentTarget;
+    const rect = img.getBoundingClientRect();
+    const nw = img.naturalWidth, nh = img.naturalHeight;
+    if (!nw || !nh) return;
+    const sc = Math.min(rect.width / nw, rect.height / nh);
+    const ox = (rect.width - nw * sc) / 2, oy = (rect.height - nh * sc) / 2;
+    const ax = (e.clientX - rect.left - ox) / sc, ay = (e.clientY - rect.top - oy) / sc;
+    if (ax < 0 || ay < 0 || ax > nw || ay > nh) return;
+    // piksel kanvas -> satuan viewBox (= piksel gambar kerja) -> koordinat sumber
+    const sx = (ax * result.layout.W) / nw - result.layout.originX;
+    const sy = (ay * result.layout.H) / nh - result.layout.originY;
+    if (sx < 0 || sy < 0 || sx >= result.w || sy >= result.h) return;
+    const next = [...seeds, [sx / result.w, sy / result.h]];
+    setSeeds(next);
+    run(next);
+  };
+  const undoSeed = () => { const next = seeds.slice(0, -1); setSeeds(next); run(next); };
+  const resetSeeds = () => { setSeeds([]); run([]); };
 
   const downloadJpg = async () => {
     if (!result) return;
@@ -343,7 +368,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </div>
           </div>
 
-          <button onClick={run} disabled={busy} className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60">
+          <button onClick={() => run()} disabled={busy} className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60">
             {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Shapes className="w-4 h-4" />}
             {busy ? 'Men-trace...' : 'Jalankan Auto-Trace'}
           </button>
@@ -357,8 +382,22 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             <div className="space-y-1">
               <div className={`text-[10px] uppercase tracking-wider ${sub}`}>SVG hasil trace</div>
               <div className="rounded-xl overflow-hidden border border-white/10 min-h-[120px]" style={CHECKER}>
-                {result ? <img src={result.svgUrl} alt="svg" className="w-full max-h-[360px] object-contain" /> : <div className={`py-10 text-center text-xs ${sub}`}>Belum ada hasil</div>}
+                {result ? <img src={result.svgUrl} alt="svg" onClick={onPreviewTap} className={`w-full max-h-[360px] object-contain ${tapMode ? 'cursor-crosshair' : ''}`} /> : <div className={`py-10 text-center text-xs ${sub}`}>Belum ada hasil</div>}
               </div>
+              {result && removeBg && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button onClick={() => setTapMode((v) => !v)} className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border ${tapMode ? 'bg-amber-500 text-slate-950 border-amber-400' : 'border-white/15'}`}>
+                      <MousePointerClick className="w-3.5 h-3.5" /> {tapMode ? 'Mode ketuk aktif' : 'Ketuk untuk buang/kembalikan'}
+                    </button>
+                    {seeds.length > 0 && <>
+                      <button onClick={undoSeed} disabled={busy} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] flex items-center gap-1 disabled:opacity-50"><Undo2 className="w-3.5 h-3.5" /> Batal</button>
+                      <button onClick={resetSeeds} disabled={busy} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] disabled:opacity-50">Reset ({seeds.length})</button>
+                    </>}
+                  </div>
+                  {tapMode && <p className={`text-[10px] ${sub}`}>Ketuk bidang putih yang seharusnya transparan (mis. sela di bawah bus) untuk membuangnya, atau ketuk area kosong yang ikut terbuang untuk mengembalikannya. Trace otomatis diulang. Garis tepi tidak bisa terhapus lewat ketukan.</p>}
+                </div>
+              )}
             </div>
           </div>
 

@@ -239,6 +239,50 @@ export function sealGaps(bgMask, w, h, r) {
   return added;
 }
 
+// Ketukan pengguna: tiap titik (pecahan lebar/tinggi) membalik status satu bidang (objek -> latar hanya untuk bidang
+// sewarna latar). Bidang = piksel tersambung yang
+// statusnya sama dengan titik itu (objek/latar) dan warnanya dekat dengan warna titik (jumlah selisih RGB <= 60), jadi
+// banjir berhenti di garis tepi. Bidang yang menyentuh tepi gambar atau > 25% gambar dibatalkan (mis. ketukan di latar
+// luar yang akan menjadikan seluruh latar objek). Mengembalikan jumlah bidang yang benar-benar dibalik.
+export function applySeeds(imgd, mask, seeds) {
+  const { width: w, height: h, data } = imgd;
+  const n = w * h, stack = new Int32Array(n), mark = new Uint8Array(n);
+  // warna latar rata-rata (sampel jarang): ketukan hanya boleh membuang bidang yang warnanya mirip latar. Ketukan meleset
+  // ke garis tepi gelap tidak boleh menghapus seluruh garis yang tersambung.
+  const bgc = [0, 0, 0];
+  let bn = 0;
+  for (let p = 0; p < n; p += 7) if (mask[p]) { bgc[0] += data[p * 4]; bgc[1] += data[p * 4 + 1]; bgc[2] += data[p * 4 + 2]; bn++; }
+  if (bn) { bgc[0] /= bn; bgc[1] /= bn; bgc[2] /= bn; }
+  let done = 0;
+  for (const [fx, fy] of seeds || []) {
+    const sx = Math.max(0, Math.min(w - 1, Math.round(fx * w))), sy = Math.max(0, Math.min(h - 1, Math.round(fy * h)));
+    const s0 = sy * w + sx, st = mask[s0];
+    const r0 = data[s0 * 4], g0 = data[s0 * 4 + 1], b0 = data[s0 * 4 + 2];
+    if (!st && (!bn || Math.abs(r0 - bgc[0]) + Math.abs(g0 - bgc[1]) + Math.abs(b0 - bgc[2]) > 60)) continue;
+    const mem = [];
+    let sp = 0, border = false;
+    mark[s0] = 1; stack[sp++] = s0;
+    while (sp > 0 && mem.length <= n * 0.25) {
+      const p = stack[--sp];
+      mem.push(p);
+      const x = p % w, y = (p / w) | 0;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) border = true;
+      for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1]) {
+        if (q < 0 || mark[q] || mask[q] !== st) continue;
+        const i = q * 4;
+        if (Math.abs(data[i] - r0) + Math.abs(data[i + 1] - g0) + Math.abs(data[i + 2] - b0) > 60) continue;
+        mark[q] = 1; stack[sp++] = q;
+      }
+    }
+    while (sp > 0) mark[stack[--sp]] = 0;
+    for (const p of mem) mark[p] = 0;
+    if (border || mem.length > n * 0.25) continue;
+    for (const p of mem) mask[p] = st ? 0 : 1;
+    done++;
+  }
+  return done;
+}
+
 export function separateObjects(bgMask, w, h, { minRel = 0.002, minAbs = 40, dilate = 0, group = true } = {}) {
   const r = dilate > 0 ? Math.round(dilate) : Math.max(1, Math.round(Math.max(w, h) / 350));
   const fg = new Uint8Array(w * h);
@@ -1303,6 +1347,8 @@ export function traceImageData(imgd, opts = {}) {
   // r 8 sudah mulai mengisi sela jalur sirkuit dengan putih.
   const seal = opts.sealGaps ?? (gradient && !holes);
   if (removeBg && seal && !(bg.info && bg.info.bgLum < 128)) bg.sealed = sealGaps(bg.mask, w, h, seal === true ? Math.max(2, Math.round(Math.max(w, h) / 380)) : seal);
+  // ketukan pengguna terakhir, supaya segel celah tidak mengisi lagi lubang yang sengaja dibuang
+  if (removeBg && opts.bgSeeds && opts.bgSeeds.length) bg.seeded = applySeeds(imgd, bg.mask, opts.bgSeeds);
   const sep = separateObjects(bg.mask, w, h);
   let objects = sep.objects;
   let labels = sep.labels;
