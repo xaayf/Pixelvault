@@ -656,6 +656,51 @@ function smoothOuterRing(lab, cw, ch, K) {
   lab.set(out);
 }
 
+// Cincin antialias luar: piksel objek yang menempel ke latar dan warnanya campuran latar + warna di dalamnya (abu di antara
+// garis navy dan latar abu muda) dikuantisasi ke warna terang terdekat lalu tampak sebagai putus-putus terang di tepi garis.
+// Tiap piksel cincin (2 lintasan, ke dalam) diproyeksikan ke ruas latar -> warna label tetangga; bila cocok (sisa kecil)
+// t < 0,5 -> latar, selain itu -> label tetangga itu. Tepi jatuh di titik tengah antialias, garis tidak menebal.
+function unmixOuter(lab, cw, ch, pal, { data, w, x0, y0 }, bgc) {
+  const src = (q) => { const i = (((q / cw) | 0) + y0) * w * 4 + ((q % cw) + x0) * 4; return [data[i], data[i + 1], data[i + 2]]; };
+  for (let pass = 0; pass < 2; pass++) {
+    const out = new Int16Array(lab);
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const p = y * cw + x, c = lab[p];
+        if (c < 0) continue;
+        let touch = false;
+        const cand = new Set();
+        for (let dy = -2; dy <= 2; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= ch) { touch = touch || Math.abs(dy) === 1; continue; }
+          for (let dx = -2; dx <= 2; dx++) {
+            const xx = x + dx;
+            if (xx < 0 || xx >= cw) continue;
+            const v = lab[yy * cw + xx];
+            if (v < 0) { if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) touch = true; } else cand.add(v);
+          }
+        }
+        if (!touch) continue;
+        const s = src(p);
+        let best = null, br = 1e9;
+        for (const d of cand) {
+          const P = pal[d];
+          const vx = P.r - bgc[0], vy = P.g - bgc[1], vz = P.b - bgc[2];
+          const L2 = vx * vx + vy * vy + vz * vz;
+          if (L2 < 900) continue; // warna terlalu mirip latar: tidak bisa dibedakan
+          let t = ((s[0] - bgc[0]) * vx + (s[1] - bgc[1]) * vy + (s[2] - bgc[2]) * vz) / L2;
+          t = Math.max(0, Math.min(1, t));
+          const r = Math.hypot(bgc[0] + t * vx - s[0], bgc[1] + t * vy - s[1], bgc[2] + t * vz - s[2]);
+          if (r < br) { br = r; best = { d, t }; }
+        }
+        if (!best || br > 40) continue; // JPEG: derau kroma di tepi bisa ~30
+        out[p] = best.t < 0.5 ? -1 : (best.d === c || best.t > 0.85 ? c : best.d);
+      }
+    }
+    lab.set(out);
+  }
+}
+
 // Komponen terhubung kecil (bintik) digabung ke label tetangga yang paling banyak menyentuhnya.
 // keepPal: bila diberi, bintik gelap kecil (>= 3 px) yang jauh lebih gelap daripada sekelilingnya (L turun > 35) dibiarkan.
 // Itu mata/titik/alis kartun 2-4 px, bukan derau antialias (derau antialias warnanya di antara warna tetangganya).
@@ -943,6 +988,9 @@ function uniformLines(lab, cw, ch, pal) {
     if (h > solid || h <= 1.2 * t) stamp(x, y, h + 0.5, 2);
     else stamp(x, y, 1.2 * t + 0.5, 1);
   }
+  // Bentuk gelap kecil yang berdiri sendiri (bintang, titik, ikon mini) bukan garis tepi: kalau ikut dirampingkan, ujung
+  // bintang membulat jadi gumpalan. Komponen garis yang luasnya < 80 t^2 dibiarkan apa adanya.
+  eachComponent(lab, cw, ch, (mem, c) => { if (c === o && mem.length < 80 * t * t) for (const q of mem) keep[q] |= 2; });
   const out = new Int16Array(lab);
   for (let p = 0; p < N; p++) {
     if (keep[p] & 2) continue; // area pejal: tidak diubah
@@ -1312,11 +1360,21 @@ export function traceImageData(imgd, opts = {}) {
       // naik resolusi: target sisi panjang ~1800 px, 2-3x, total <= 4 juta piksel
       let f = opts.upscale || Math.max(2, Math.min(3, Math.round(900 / Math.max(cw, ch))));
       while (f > 2 && cw * f * ch * f > 4e6) f--;
+      const CLX = opts._clean ?? 7;
       smoothOuterRing(lab, cw, ch, pal.length);
+      if (removeBg && !(CLX & 16)) {
+        // warna latar = rata-rata piksel latar di bantalan kotak objek
+        let n = 0; const bgc = [0, 0, 0];
+        for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+          const p = (y + y0) * w + (x + x0);
+          if (!labels[p] && bg.mask[p]) { bgc[0] += data[p * 4]; bgc[1] += data[p * 4 + 1]; bgc[2] += data[p * 4 + 2]; n++; }
+        }
+        if (n > 20) unmixOuter(lab, cw, ch, pal, { data, w, x0, y0 }, bgc.map((v) => v / n));
+      }
       // bintik dibuang dengan ambang yang ikut ukuran objek (objek besar punya bintik antialias lebih besar)
       let objPx = 0;
       for (let p = 0; p < lab.length; p++) if (lab[p] >= 0) objPx++;
-      const CL = opts._clean ?? 7; // bit uji: 1 sliver, 2 bintik terang, 4 ambang bintik berskala, 8 matikan lindungi titik gelap
+      const CL = opts._clean ?? 7; // bit uji: 1 sliver, 2 bintik terang, 4 ambang bintik berskala, 8 matikan lindungi titik gelap, 16 matikan unmixOuter
       despeckle(lab, cw, ch, pal.length, CL & 4 ? Math.max(8, Math.min(60, Math.round(objPx * 0.00012))) : 8, null, CL & 8 ? null : pal);
       // mode gradien: batas pita sengaja dipertahankan untuk digabung; menggeser batasnya bisa menyambung bidang berbeda
       if (CL & 1 && !gradient) cleanSlivers(lab, cw, ch, pal);
