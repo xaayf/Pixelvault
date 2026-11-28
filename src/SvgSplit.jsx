@@ -30,10 +30,10 @@ export default function SvgSplit({ isDark }) {
   useEffect(() => { filesRef.current = files; }, [files]);
   useEffect(() => () => filesRef.current.forEach((f) => f.urls?.forEach((u) => URL.revokeObjectURL(u))), []);
 
-  const process = (list) => list.map((f) => {
+  const process = (list) => Promise.all(list.map(async (f) => {
     f.urls?.forEach((u) => URL.revokeObjectURL(u));
     try {
-      const result = splitSvg(f.text, { gapRel: gap / 100, dropBackground: dropBg, ratio, marginRel: margin / 100 });
+      const result = await splitSvg(f.text, { gapRel: gap / 100, dropBackground: dropBg, ratio, marginRel: margin / 100 });
       const objects = result.objects.map((o) => {
         const blob = new Blob([o.svg], { type: 'image/svg+xml' });
         return { ...o, blob, url: URL.createObjectURL(blob), nodes: countNodes(o.svg) };
@@ -42,14 +42,18 @@ export default function SvgSplit({ isDark }) {
     } catch (e) {
       return { ...f, result: null, error: e.message || 'Gagal memecah SVG', urls: [] };
     }
-  });
+  }));
 
   // hitung ulang semua saat opsi berubah (cepat: hanya ukur DOM, tanpa trace)
   useEffect(() => {
     if (!filesRef.current.length) return undefined;
     setBusy(true);
-    const t = setTimeout(() => { setFiles((arr) => process(arr)); setBusy(false); }, 150);
-    return () => clearTimeout(t);
+    let dead = false;
+    const t = setTimeout(async () => {
+      const next = await process(filesRef.current);
+      if (!dead) { setFiles(next); setBusy(false); }
+    }, 150);
+    return () => { dead = true; clearTimeout(t); };
   }, [gap, dropBg, ratio, margin]); // eslint-disable-line
 
   const pick = async (e) => {
@@ -64,7 +68,8 @@ export default function SvgSplit({ isDark }) {
       used.add(name);
       return { id: `${Date.now()}_${i}`, name, text: await f.text() };
     }));
-    setFiles((arr) => [...arr, ...process(add)]);
+    const done = await process(add);
+    setFiles((arr) => [...arr, ...done]);
     setBusy(false);
   };
 
@@ -114,7 +119,7 @@ export default function SvgSplit({ isDark }) {
           <input type="checkbox" checked={dropBg} onChange={(e) => setDropBg(e.target.checked)} className="w-5 h-5" />
           <span>Buang bidang latar penuh</span>
         </label>
-        <p className={`col-span-2 sm:col-span-4 text-[10px] ${sub}`}>Celah gabung: bagian yang jaraknya di bawah angka ini (persen sisi terpanjang) dianggap satu objek. Naikkan bila satu objek terpecah, turunkan bila dua objek menyatu.</p>
+        <p className={`col-span-2 sm:col-span-4 text-[10px] ${sub}`}>Celah gabung: bagian yang jaraknya di bawah angka ini (persen sisi terpanjang) dianggap satu objek. Naikkan bila satu objek terpecah, turunkan bila dua objek menyatu. Objek dicari dari hasil render SVG, jadi latar putih hasil tracer lain tidak lagi menyatukan semuanya.</p>
       </div>
 
       <button onClick={downloadZip} disabled={!total || busy} className="w-full min-h-[46px] rounded-xl bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50">

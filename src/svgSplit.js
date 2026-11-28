@@ -5,6 +5,8 @@
 // menyisakan elemen kelompok itu (struktur grup, transform, style, defs tetap), dengan viewBox dirapatkan ke objek.
 // Butuh DOM browser (getBoundingClientRect), jadi tidak jalan di Web Worker.
 
+import { detectBackground, separateObjects } from './vectorize.js';
+
 const SVGNS = 'http://www.w3.org/2000/svg';
 const GRAPHIC = new Set(['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image', 'use']);
 const SKIP_ANCESTORS = new Set(['defs', 'clipPath', 'mask', 'pattern', 'symbol', 'marker', 'linearGradient', 'radialGradient', 'filter', 'metadata', 'title', 'desc', 'style']);
@@ -132,6 +134,10 @@ function measure(svgText) {
     const base = live.getBoundingClientRect();
     const sx = vb[2] / (base.width || vb[2]), sy = vb[3] / (base.height || vb[3]);
     const toBox = (r) => ({ x0: vb[0] + (r.left - base.left) * sx, y0: vb[1] + (r.top - base.top) * sy, x1: vb[0] + (r.right - base.left) * sx, y1: vb[1] + (r.bottom - base.top) * sy });
+    const fillOf = (el) => {
+      const m = (getComputedStyle(el).fill || '').match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/);
+      return m ? [+m[1], +m[2], +m[3]] : null;
+    };
     const liveEls = [...live.querySelectorAll('*')];
     const docEls = [...root.querySelectorAll('*')];
     const pieces = [];
@@ -146,14 +152,14 @@ function measure(svgText) {
           subs.forEach((d, si) => {
             tmp.setAttribute('d', d);
             const r = tmp.getBoundingClientRect();
-            if (r.width > 0 || r.height > 0) pieces.push({ el: docEl, sub: si, d, box: toBox(r) });
+            if (r.width > 0 || r.height > 0) pieces.push({ el: docEl, sub: si, d, box: toBox(r), fill: fillOf(el) });
           });
           tmp.remove();
           return;
         }
       }
       const r = el.getBoundingClientRect();
-      if (r.width > 0 || r.height > 0) pieces.push({ el: docEl, sub: -1, box: toBox(r) });
+      if (r.width > 0 || r.height > 0) pieces.push({ el: docEl, sub: -1, box: toBox(r), fill: fillOf(el) });
     });
     // Unit = anak tingkat atas (setelah membuka grup pembungkus tunggal) bila semuanya grup <g>, misalnya objek-1..N
     // dari Auto-Trace. Potongan dalam satu unit selalu satu objek. Dipakai hanya kalau kotak unit hampir tidak saling
@@ -185,6 +191,52 @@ function measure(svgText) {
     host.remove();
   }
 }
+
+// ---------- objek dari hasil render ----------
+// SVG dirender jadi gambar (sisi panjang ~1600 px), lalu latar dan objek dicari dengan mesin yang sama seperti Auto-Trace.
+// Ini tahan terhadap SVG hasil tracer lain yang ikut men-trace latar putih menjadi potongan besar yang menyambung ke semua
+// objek (dengan metode kotak saja semuanya jadi satu objek).
+async function rasterObjects(svgText, vb, gapRel) {
+  const long = 1600;
+  const k = long / Math.max(vb[2], vb[3]);
+  const RW = Math.max(1, Math.round(vb[2] * k)), RH = Math.max(1, Math.round(vb[3] * k));
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  const root = doc.documentElement;
+  root.setAttribute('width', String(RW));
+  root.setAttribute('height', String(RH));
+  root.setAttribute('viewBox', vb.join(' '));
+  root.setAttribute('preserveAspectRatio', 'none');
+  if (!root.getAttribute('xmlns')) root.setAttribute('xmlns', SVGNS);
+  const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)], { type: 'image/svg+xml' }));
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('render gagal')); i.src = url; });
+    const c = document.createElement('canvas');
+    c.width = RW; c.height = RH;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, RW, RH);
+    ctx.drawImage(img, 0, 0, RW, RH);
+    const imgd = ctx.getImageData(0, 0, RW, RH);
+    const bg = detectBackground(imgd, { tol: 10, shadow: false });
+    // dilasi dari kedua sisi: celah g tertutup bila r >= g/2
+    const sep = separateObjects(bg.mask, RW, RH, { dilate: Math.max(1, (gapRel * long) / 2) });
+    // warna latar = median piksel tepi
+    const rs = [], gs = [], bs = [];
+    const d = imgd.data;
+    const sample = (x, y) => { const i = (y * RW + x) * 4; rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]); };
+    for (let x = 0; x < RW; x += 2) { sample(x, 0); sample(x, RH - 1); }
+    for (let y = 0; y < RH; y += 2) { sample(0, y); sample(RW - 1, y); }
+    const med = (a) => a.sort((u, v) => u - v)[a.length >> 1];
+    const sx = vb[2] / RW, sy = vb[3] / RH;
+    const objects = sep.objects.map((o) => ({
+      box: { x0: vb[0] + (o.x - 1) * sx, y0: vb[1] + (o.y - 1) * sy, x1: vb[0] + (o.x + o.w + 1) * sx, y1: vb[1] + (o.y + o.h + 1) * sy }
+    }));
+    return { objects, bgColor: [med(rs), med(gs), med(bs)] };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+const interArea = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
 
 // ---------- kelompokkan ----------
 function cluster(boxes, gap, units = []) {
@@ -232,12 +284,50 @@ const area = (b) => Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0);
 // opts: gapRel (celah gabung relatif sisi terpanjang kanvas), dropBackground (buang bidang yang menutup hampir seluruh
 // kanvas), ratio (kunci SPLIT_RATIOS), marginRel, minRel (kelompok yang lebih kecil dari ini relatif kelompok terbesar
 // ditempel ke kelompok terdekat, misalnya bintik/sisa).
-export function splitSvg(svgText, { gapRel = 0.005, dropBackground = true, ratio = 'asli', marginRel = 0.04, minRel = 0.003 } = {}) {
+export async function splitSvg(svgText, { gapRel = 0.005, dropBackground = true, ratio = 'asli', marginRel = 0.04, minRel = 0.003 } = {}) {
   const { doc, root, vb, pieces: all } = measure(svgText);
   const canvasArea = vb[2] * vb[3];
   const bgPieces = dropBackground ? all.filter((p) => area(p.box) >= 0.85 * canvasArea) : [];
-  const pieces = all.filter((p) => !bgPieces.includes(p));
+  let pieces = all.filter((p) => !bgPieces.includes(p));
   if (pieces.length === 0) throw new Error('Tidak ada objek yang bisa dipisah');
+  let list = null;
+  let ras = null;
+  try { ras = await rasterObjects(svgText, vb, gapRel); } catch { ras = null; }
+  if (ras && ras.objects.length >= 2) {
+    // Tiap potongan masuk ke objek render yang kotaknya paling banyak ia timpa. Potongan sewarna latar yang menimpa >= 2
+    // objek (latar putih di sela-sela objek) atau tidak menimpa objek mana pun dianggap latar.
+    const bc = ras.bgColor;
+    const nearBg = (f) => f && Math.abs(f[0] - bc[0]) + Math.abs(f[1] - bc[1]) + Math.abs(f[2] - bc[2]) <= 36;
+    const groupsR = ras.objects.map((o) => ({ pieces: [], box: o.box }));
+    const keep = [];
+    pieces.forEach((p) => {
+      const pa = Math.max(1e-9, area(p.box));
+      let best = -1, bi = 0, hits = 0;
+      ras.objects.forEach((o, i) => {
+        const ia = interArea(p.box, o.box);
+        if (ia > 0.1 * pa) hits++;
+        if (ia > bi) { bi = ia; best = i; }
+      });
+      if (dropBackground && nearBg(p.fill) && (hits >= 2 || best < 0)) { bgPieces.push(p); return; }
+      if (best < 0) {
+        const cx = (p.box.x0 + p.box.x1) / 2, cy = (p.box.y0 + p.box.y1) / 2;
+        let bd = Infinity;
+        ras.objects.forEach((o, i) => {
+          const dx = Math.max(o.box.x0 - cx, 0, cx - o.box.x1), dy = Math.max(o.box.y0 - cy, 0, cy - o.box.y1);
+          if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; best = i; }
+        });
+      }
+      groupsR[best].pieces.push(p);
+      keep.push(p);
+    });
+    pieces = keep;
+    list = groupsR.filter((g) => g.pieces.length);
+  }
+  if (!list) list = clusterByBoxes(pieces, vb, gapRel, minRel);
+  return finish(list, { doc, root, vb, all, bgPieces, ratio, marginRel });
+}
+
+function clusterByBoxes(pieces, vb, gapRel, minRel) {
   const gap = Math.max(vb[2], vb[3]) * gapRel;
   const lab = cluster(pieces.map((p) => p.box), gap, pieces.map((p) => p.unit));
   let groups = new Map();
@@ -257,6 +347,10 @@ export function splitSvg(svgText, { gapRel = 0.005, dropBackground = true, ratio
     });
     if (best) { best.pieces.push(...t.pieces); best.box = unionBox([best.box, t.box]); }
   });
+  return list;
+}
+
+function finish(list, { doc, root, vb, all, bgPieces, ratio, marginRel }) {
   // urut per baris lalu kiri->kanan
   list.sort((a, b) => a.box.y0 - b.box.y0);
   const rows = [];

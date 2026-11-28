@@ -128,8 +128,8 @@ export function detectBackground(imgd, { tol = 8, shadow = true } = {}) {
 
 // ---------- pisah objek ----------
 // Komponen terhubung dari piksel non-latar (setelah dilasi kecil agar celah sempit tidak memecah satu objek).
-export function separateObjects(bgMask, w, h, { minRel = 0.01, minAbs = 120 } = {}) {
-  const r = Math.max(1, Math.round(Math.max(w, h) / 350));
+export function separateObjects(bgMask, w, h, { minRel = 0.01, minAbs = 120, dilate = 0 } = {}) {
+  const r = dilate > 0 ? Math.round(dilate) : Math.max(1, Math.round(Math.max(w, h) / 350));
   const fg = new Uint8Array(w * h);
   for (let p = 0; p < fg.length; p++) fg[p] = bgMask[p] ? 0 : 1;
   // dilasi persegi radius r (dua lintasan terpisah)
