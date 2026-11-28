@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { UploadCloud, Loader2, AlertTriangle, CheckCircle2, ScanSearch, PenTool, ListChecks, Square, CheckSquare, X, Image as ImageIcon, FileCode2 } from 'lucide-react';
-import { analyzeForeignSvg, svgChecklist, findHotspots } from './inspect.js';
-import { DEFAULT_LIMITS } from './vectorize.js';
+import { analyzeForeignSvg, svgChecklist, findHotspots, matchObject } from './inspect.js';
+import { DEFAULT_LIMITS, analyzeImage, detectBackground, separateObjects } from './vectorize.js';
 import { loadImage } from './traceRunner.js';
 
 const ZOOMS = [1, 2, 4, 8];
@@ -188,13 +188,32 @@ export default function SvgInspect({ isDark }) {
         const octx = canvasOf(iw, ih);
         octx.drawImage(oimg, 0, 0, iw, ih);
         const od = octx.getImageData(0, 0, iw, ih).data;
-        const bs = bbox(a, W, H), bo = bbox(od, iw, ih);
-        if (!bs || !bo) throw new Error('Objek tidak terdeteksi di SVG atau gambar asli');
+        const bs = bbox(a, W, H);
+        if (!bs) throw new Error('SVG kosong');
+        // Objek di gambar asli dipisah dengan cara yang sama seperti saat trace. Kandidat: gabungan semua objek (SVG gabungan
+        // vs lembar utuh) dan tiap objek sendiri (SVG satu objek vs lembar berisi banyak ikon). Dipilih yang paling cocok.
+        const src = { width: iw, height: ih, data: od };
+        const an = analyzeImage(src, { naturalLong: Math.max(oimg.naturalWidth, oimg.naturalHeight) });
+        const bgm = detectBackground(src, { tol: an.settings?.bgTol ?? 10, shadow: true, holes: !!an.settings?.holes });
+        const sep = separateObjects(bgm.mask, iw, ih);
+        const objs = sep.objects.length ? sep.objects : [{ index: 0, x: 0, y: 0, w: iw, h: ih }];
+        const all = { index: 0, x: Math.min(...objs.map((o) => o.x)), y: Math.min(...objs.map((o) => o.y)) };
+        all.w = Math.max(...objs.map((o) => o.x + o.w)) - all.x;
+        all.h = Math.max(...objs.map((o) => o.y + o.h)) - all.y;
+        const m = matchObject(a, W, H, bs, sep.labels, objs.length > 1 ? [all, ...objs] : objs, iw, od);
+        if (!m || m.iou < 0.6) {
+          if (!dead) {
+            setHotspots(null);
+            setRatioWarn(`SVG ini tidak cocok dengan objek mana pun di gambar asli (kecocokan ${m ? Math.round(m.iou * 100) : 0}%). Kemungkinan SVG berasal dari gambar lain. Bagian rawan tidak ditandai.`);
+          }
+          return;
+        }
+        const bo = m.obj;
         const sc = (bs.w / bo.w + bs.h / bo.h) / 2;
-        const ar = (bs.w / bs.h) / (bo.w / bo.h);
-        const warn = Math.abs(ar - 1) > 0.03
-          ? 'Bentuk keseluruhan SVG dan gambar asli tidak sebanding (bayangan/latar asli ikut terhitung, atau ini gambar yang berbeda). Kotak rawan bisa meleset.'
-          : '';
+        const which = bo.index === 0 ? 'seluruh gambar' : `objek ${bo.index} dari ${objs.length}`;
+        const warn = m.iou < 0.75
+          ? `Dicocokkan ke ${which}, tapi kecocokannya rendah (${Math.round(m.iou * 100)}%). Kotak rawan bisa meleset.`
+          : objs.length > 1 ? `Dicocokkan ke ${which} di gambar asli (kecocokan ${Math.round(m.iou * 100)}%).` : '';
         const bctx = canvasOf(W, H);
         bctx.drawImage(octx.canvas, bs.x - bo.x * sc, bs.y - bo.y * sc, iw * sc, ih * sc);
         const b = bctx.getImageData(0, 0, W, H).data;
@@ -217,7 +236,7 @@ export default function SvgInspect({ isDark }) {
     if (!svgFile || !outline) return '';
     try { return outlineMarkup(svgFile.text, svgFile.stats.viewBox); } catch { return ''; }
   }, [svgFile, outline]);
-  const checklist = useMemo(() => (st ? svgChecklist(st, { maxNodes, maxColors, hotspots }) : null), [st, maxNodes, maxColors, hotspots]);
+  const checklist = useMemo(() => (st ? svgChecklist(st, { maxNodes, maxColors, hotspots, mismatch: /^SVG ini tidak cocok/.test(ratioWarn) }) : null), [st, maxNodes, maxColors, hotspots, ratioWarn]);
   const focusSpot = (i) => { setShowSpots(true); setZoom(8); setFocus(i); };
   useEffect(() => {
     if (focus < 0 || !st || !spots[focus]) return undefined;
@@ -300,8 +319,10 @@ export default function SvgInspect({ isDark }) {
                 ))}
               </div>
             )}
-            {ratioWarn && <p className="text-[11px] text-amber-400 flex gap-1.5"><AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />{ratioWarn}</p>}
-            {!srcFile && <p className={`text-[10px] ${sub}`}>Bagian rawan butuh gambar asli sebagai pembanding (gambar yang di-trace, latar polos). Posisi diselaraskan otomatis walau SVG dipotong atau diberi margin.</p>}
+            {ratioWarn && (/^Dicocokkan ke [^,]*\(kecocokan/.test(ratioWarn)
+              ? <p className="text-[11px] text-emerald-400 flex gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />{ratioWarn}</p>
+              : <p className="text-[11px] text-amber-400 flex gap-1.5"><AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />{ratioWarn}</p>)}
+            {!srcFile && <p className={`text-[10px] ${sub}`}>Bagian rawan butuh gambar asli sebagai pembanding (gambar yang di-trace, latar polos). Boleh lembar utuh berisi banyak ikon: objek yang cocok dicari otomatis.</p>}
             {spots.length > 0 && showSpots && <p className={`text-[10px] ${sub}`}>Kotak merah = tepi yang tidak ada di gambar asli (cuilan, benjol, batas warna di dalam garis) atau garis asli yang hilang/terpotong. Ketuk nomornya untuk zoom 8x. Gelombang halus di bawah ~2 px tidak tertangkap: cek dengan Outline.</p>}
             {outline && <p className={`text-[10px] ${sub}`}>Outline: garis biru = path, titik merah = titik jangkar. Titik yang menumpuk rapat atau garis yang berkelok = bagian yang perlu dirapikan.</p>}
           </div>

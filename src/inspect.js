@@ -241,7 +241,7 @@ export function analyzeForeignSvg(svg) {
 }
 
 // Daftar periksa untuk SVG unggahan (tanpa data trace)
-export function svgChecklist(st, { maxNodes, maxColors, hotspots = null }) {
+export function svgChecklist(st, { maxNodes, maxColors, hotspots = null, mismatch = false }) {
   const spots = hotspots ? hotspots.spots.length : null;
   const auto = [
     { id: 'fmt', ok: true, label: 'Format SVG (diterima Adobe bersama AI/EPS)' },
@@ -251,7 +251,7 @@ export function svgChecklist(st, { maxNodes, maxColors, hotspots = null }) {
     { id: 'closed', ok: st.open === 0, label: st.open === 0 ? 'Semua bidang isi tertutup' : `${st.open} bidang isi belum tertutup` },
     { id: 'nodes', ok: st.nodes <= maxNodes, label: `${st.nodes} titik (batas ${maxNodes})` },
     { id: 'colors', ok: st.colors <= maxColors, label: `${st.colors} warna (batas ${maxColors})` },
-    { id: 'spots', ok: spots === 0, label: spots == null ? 'Bagian rawan: unggah gambar asli (PNG/JPG) untuk mengecek' : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan, cek dari dekat` }
+    { id: 'spots', ok: spots === 0, label: spots == null ? (mismatch ? 'Bagian rawan: gambar asli tidak cocok dengan SVG ini' : 'Bagian rawan: unggah gambar asli (PNG/JPG) untuk mengecek') : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan, cek dari dekat` }
   ];
   const manual = [
     { id: 'look', label: 'Sudah cek bagian rawan + mode Outline di zoom 8x' },
@@ -259,4 +259,46 @@ export function svgChecklist(st, { maxNodes, maxColors, hotspots = null }) {
     { id: 'meta', label: 'Judul & keyword tanpa nama merek, seniman, atau karakter' }
   ];
   return { auto, manual };
+}
+
+// ---------- cocokkan SVG satu objek ke lembar gambar asli ----------
+// svg = render SVG (RGBA, W x H) di latar putih, bs = kotak pembatas objeknya. labels/objects = hasil separateObjects
+// pada gambar asli (iw x ih). Tiap objek kandidat dinilai dengan IoU topeng: piksel SVG dipetakan ke kotak objek itu.
+// Objek berindeks 0 = gabungan semua objek (SVG gabungan vs lembar utuh).
+// Mengembalikan objek terbaik + IoU; IoU rendah = SVG bukan hasil trace gambar ini (jangan tandai bagian rawan).
+export function matchObject(svg, W, H, bs, labels, objects, iw, src = null) {
+  const step = Math.max(1, Math.round(Math.sqrt((bs.w * bs.h) / 40000)));
+  const inSvg = (x, y) => { const i = (y * W + x) * 4; return svg[i] < 245 || svg[i + 1] < 245 || svg[i + 2] < 245; };
+  const arS = bs.w / bs.h;
+  const cands = objects
+    .map((o) => ({ o, ar: Math.abs(Math.log((o.w / o.h) / arS)) }))
+    .filter((c) => c.ar < 0.35)
+    .sort((a, b) => a.ar - b.ar)
+    .slice(0, 6);
+  let best = null;
+  for (const { o } of cands) {
+    let inter = 0, uni = 0;
+    const ca = [0, 0, 0], cb = [0, 0, 0];
+    for (let y = bs.y; y < bs.y + bs.h; y += step) {
+      for (let x = bs.x; x < bs.x + bs.w; x += step) {
+        const sx = Math.min(iw - 1, Math.round(o.x + ((x - bs.x + 0.5) * o.w) / bs.w));
+        const sy = Math.round(o.y + ((y - bs.y + 0.5) * o.h) / bs.h);
+        const a = inSvg(x, y), b = o.index === 0 ? labels[sy * iw + sx] > 0 : labels[sy * iw + sx] === o.index;
+        if (a && b) {
+          inter++;
+          if (src) {
+            const i = (y * W + x) * 4, j = (sy * iw + sx) * 4;
+            ca[0] += svg[i]; ca[1] += svg[i + 1]; ca[2] += svg[i + 2]; cb[0] += src[j]; cb[1] += src[j + 1]; cb[2] += src[j + 2];
+          }
+        }
+        if (a || b) uni++;
+      }
+    }
+    const iou = uni ? inter / uni : 0;
+    // objek kembar bentuknya (tiga garpu) dibedakan dari warna rata-rata
+    const cd = src && inter ? Math.hypot(ca[0] - cb[0], ca[1] - cb[1], ca[2] - cb[2]) / inter : 0;
+    const score = iou * (1 - Math.min(0.5, cd / 200));
+    if (!best || score > best.score) best = { obj: o, iou, score };
+  }
+  return best;
 }
