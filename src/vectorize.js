@@ -194,7 +194,52 @@ export function detectBackground(imgd, { tol = 8, shadow = true, holes = false }
 
 // ---------- pisah objek ----------
 // Komponen terhubung dari piksel non-latar (setelah dilasi kecil agar celah sempit tidak memecah satu objek).
-export function separateObjects(bgMask, w, h, { minRel = 0.002, minAbs = 40, dilate = 0 } = {}) {
+// Ilustrasi putih tanpa garis tepi (badan laptop, kartu, cangkir) bersambung ke latar putih lewat celah sempit, jadi
+// banjir latar menelannya. Mask objek ditutup (dilasi lalu erosi radius r) supaya celah <= 2r tersegel; bidang latar yang
+// kemudian tidak terjangkau dari tepi gambar dikembalikan jadi isi objek. Pita segelnya sendiri tetap latar (tidak ada baji
+// putih baru di lekukan luar objek). Mengubah bg.mask di tempat; mengembalikan jumlah piksel yang dikembalikan.
+function dilateSq(src, w, h, r) {
+  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let last = -1e9;
+    for (let x = 0; x < w; x++) { if (src[row + x]) last = x; if (x - last <= r) tmp[row + x] = 1; }
+    last = 1e9;
+    for (let x = w - 1; x >= 0; x--) { if (src[row + x]) last = x; if (last - x <= r) tmp[row + x] = 1; }
+  }
+  for (let x = 0; x < w; x++) {
+    let last = -1e9;
+    for (let y = 0; y < h; y++) { if (tmp[y * w + x]) last = y; if (y - last <= r) out[y * w + x] = 1; }
+    last = 1e9;
+    for (let y = h - 1; y >= 0; y--) { if (tmp[y * w + x]) last = y; if (last - y <= r) out[y * w + x] = 1; }
+  }
+  return out;
+}
+export function sealGaps(bgMask, w, h, r) {
+  const n = w * h;
+  const fg = new Uint8Array(n);
+  for (let p = 0; p < n; p++) fg[p] = bgMask[p] ? 0 : 1;
+  const dil = dilateSq(fg, w, h, r);
+  const inv = new Uint8Array(n);
+  for (let p = 0; p < n; p++) inv[p] = dil[p] ? 0 : 1;
+  const ero = dilateSq(inv, w, h, r); // erosi dil = dilasi komplemennya
+  // closed = dil & !ero. Banjir dari tepi gambar melalui piksel yang bukan closed.
+  const out = new Uint8Array(n), stack = new Int32Array(n);
+  let sp = 0;
+  const push = (p) => { if (!out[p] && !(dil[p] && !ero[p])) { out[p] = 1; stack[sp++] = p; } };
+  for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+  while (sp > 0) {
+    const p = stack[--sp], x = p % w;
+    if (x > 0) push(p - 1); if (x < w - 1) push(p + 1);
+    if (p >= w) push(p - w); if (p < n - w) push(p + w);
+  }
+  let added = 0;
+  for (let p = 0; p < n; p++) if (bgMask[p] && !out[p] && !(dil[p] && !ero[p])) { bgMask[p] = 0; added++; }
+  return added;
+}
+
+export function separateObjects(bgMask, w, h, { minRel = 0.002, minAbs = 40, dilate = 0, group = true } = {}) {
   const r = dilate > 0 ? Math.round(dilate) : Math.max(1, Math.round(Math.max(w, h) / 350));
   const fg = new Uint8Array(w * h);
   for (let p = 0; p < fg.length; p++) fg[p] = bgMask[p] ? 0 : 1;
@@ -238,6 +283,7 @@ export function separateObjects(bgMask, w, h, { minRel = 0.002, minAbs = 40, dil
     }
     comps.push(c);
   }
+  if (group) groupFragments(comps);
   const maxArea = comps.reduce((m, c) => Math.max(m, c.area), 0);
   const keep = comps.filter((c) => c.area >= Math.max(minAbs, minRel * maxArea));
   // urut per baris (objek yang rentang vertikalnya bertumpang tindih = satu baris), lalu kiri->kanan dalam baris.
@@ -250,11 +296,46 @@ export function separateObjects(bgMask, w, h, { minRel = 0.002, minAbs = 40, dil
   }
   keep.length = 0;
   rows.forEach((r) => { r.items.sort((a, b) => a.x0 + a.x1 - b.x0 - b.x1); keep.push(...r.items); });
-  const remap = new Int32Array(comps.length + 1);
+  const remap = new Int32Array(comps.length + (comps.merged ? comps.merged.length : 0) + 1);
   keep.forEach((c, i) => { remap[c.id] = i + 1; });
+  // potongan yang digabung ke induknya memakai nomor induk
+  for (const c of comps.merged || []) remap[c.id] = remap[c.parent.id];
   const out = new Int32Array(w * h);
   for (let p = 0; p < out.length; p++) out[p] = fg[p] ? remap[labels[p]] : 0;
   return { labels: out, objects: keep.map((c, i) => ({ index: i + 1, area: c.area, x: c.x0, y: c.y0, w: c.x1 - c.x0 + 1, h: c.y1 - c.y0 + 1 })) };
+}
+
+// Ilustrasi tanpa garis tepi di latar putih (ikon gradien lembut) pecah jadi potongan karena bagian putihnya ikut terbuang
+// sebagai latar: kartu dasbor terpisah dari laptop, batang grafik dari roket, matahari dari panel surya. Potongan yang
+// kotaknya banyak menimpa kotak objek yang lebih besar (>= 25% kotaknya sendiri, induk lebih luas) digabung ke induk itu.
+// Objek bersebelahan di grid (kotak tidak bertumpang tindih) tidak tersentuh.
+function groupFragments(comps) {
+  const root = (c) => { while (c.parent) c = c.parent; return c; };
+  const ov = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0) + 1) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) + 1);
+  const bx = (c) => (c.x1 - c.x0 + 1) * (c.y1 - c.y0 + 1);
+  for (let changed = true; changed;) {
+    changed = false;
+    const live = comps.filter((c) => !c.parent && c.area > 0).sort((a, b) => a.area - b.area);
+    for (const sm of live) {
+      if (sm.parent) continue;
+      let best = null, bo = 0;
+      for (const big of live) {
+        if (big === sm || big.parent || big.area < sm.area) continue;
+        const o = ov(sm, big);
+        if (o >= 0.25 * bx(sm) && o > bo) { bo = o; best = big; }
+      }
+      if (!best) continue;
+      sm.parent = best;
+      best.area += sm.area;
+      best.x0 = Math.min(best.x0, sm.x0); best.y0 = Math.min(best.y0, sm.y0);
+      best.x1 = Math.max(best.x1, sm.x1); best.y1 = Math.max(best.y1, sm.y1);
+      changed = true;
+    }
+  }
+  for (let i = comps.length - 1; i >= 0; i--) if (comps[i].parent) { comps[i].parent = root(comps[i]); }
+  const merged = comps.filter((c) => c.parent);
+  for (const c of merged) comps.splice(comps.indexOf(c), 1);
+  comps.merged = merged;
 }
 
 // ---------- palet (Lab, seimbang terhadap luas) ----------
@@ -1170,6 +1251,10 @@ export function traceImageData(imgd, opts = {}) {
 
   let bg = { mask: new Uint8Array(w * h), ratio: 0, info: null };
   if (removeBg) bg = detectBackground(imgd, { tol: bgTol, shadow, holes });
+  // Segel celah otomatis untuk gaya lembut tanpa garis tepi (mode gradien) di latar terang. r ~ sisi/380 (4 px di 1536):
+  // r 8 sudah mulai mengisi sela jalur sirkuit dengan putih.
+  const seal = opts.sealGaps ?? (gradient && !holes);
+  if (removeBg && seal && !(bg.info && bg.info.bgLum < 128)) bg.sealed = sealGaps(bg.mask, w, h, seal === true ? Math.max(2, Math.round(Math.max(w, h) / 380)) : seal);
   const sep = separateObjects(bg.mask, w, h);
   let objects = sep.objects;
   let labels = sep.labels;
