@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import GlassSelect from './GlassSelect.jsx';
-import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, Image as ImageIcon, MousePointerClick, Undo2 } from 'lucide-react';
+import { Shapes, Loader2, Download, AlertTriangle, CheckCircle2, UploadCloud, Archive, Wand2, Layers, Scissors, Image as ImageIcon, MousePointerClick, Undo2, ScanSearch, PenTool, ListChecks, Square, CheckSquare } from 'lucide-react';
 import BatchTrace from './BatchTrace.jsx';
 import SvgSplit from './SvgSplit.jsx';
 import { DETAIL_LEVELS, SMOOTHNESS, RATIOS, DEFAULT_LIMITS, meanAbsDiff } from './vectorize.js';
 import { makeZip } from './zip.js';
+import { outlineSvg, findHotspots, adobeChecklist } from './inspect.js';
 
 const EDGES = [1000, 1400, 2000];
+const ZOOMS = [1, 2, 4, 8];
 const PROFILE_LABEL = { 'garis-tipis': 'Garis tipis', gradasi: 'Gradasi / painterly', stiker: 'Stiker / bentuk tebal', 'ilustrasi-garis': 'Ilustrasi bergaris tepi' };
 const CHECKER = {
   backgroundImage:
@@ -61,6 +63,12 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const [seeds, setSeeds] = useState([]);
   const [tapMode, setTapMode] = useState(false);
   const [zoom, setZoom] = useState(1);
+  // Inspeksi: mode Outline (garis path + titik jangkar), kotak bagian rawan, daftar periksa Adobe Stock
+  const [outline, setOutline] = useState(false);
+  const [showSpots, setShowSpots] = useState(true);
+  const [focus, setFocus] = useState(-1);
+  const [checked, setChecked] = useState({});
+  const boxRef = useRef(null);
   const workerRef = useRef(null);
   const reqRef = useRef(0);
 
@@ -68,7 +76,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const name = (ownUrl ? ownName : baseName) || 'trace';
 
   useEffect(() => () => { workerRef.current?.terminate(); if (ownUrl) URL.revokeObjectURL(ownUrl); }, []); // eslint-disable-line
-  useEffect(() => { setResult(null); setError(''); setAuto(true); setSeeds([]); setTapMode(false); setZoom(1); }, [srcUrl]);
+  useEffect(() => { setResult(null); setError(''); setAuto(true); setSeeds([]); setTapMode(false); setZoom(1); setOutline(false); setFocus(-1); }, [srcUrl]);
   // Deteksi otomatis: ukur karakter gambar (sisi pendek 800 px) lalu isi pengaturan. Mengubah kontrol manual mematikan mode otomatis.
   const applySettings = (st) => {
     if (!st) return;
@@ -163,7 +171,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
         const blob = new Blob([o.svg], { type: 'image/svg+xml' });
         return { ...o, blob, url: URL.createObjectURL(blob) };
       });
-      let diff = null;
+      let diff = null, hotspots = null;
       try {
         const rimg = await loadImage(svgUrl);
         const cw = Math.max(1, Math.round(out.layout.W));
@@ -192,8 +200,12 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
           n += 3;
         }
         diff = n ? sum / n / 255 : null;
+        // bagian rawan: tepi palsu (cuilan, benjol, batas corak) dan tepi sumber yang hilang
+        try { hotspots = findHotspots(a, b, cw, chh); } catch { hotspots = null; }
       } catch { /* pratinjau tetap tampil tanpa skor */ }
-      setResult({ ...out, svgUrl, svgBlob, objects, diff, w, h });
+      setResult({ ...out, svgUrl, svgBlob, objects, diff, hotspots, w, h });
+      setFocus(-1);
+      setChecked({});
     } catch (e) {
       setError(e.message || 'Trace gagal');
     } finally {
@@ -212,25 +224,35 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
 
   const onPreviewTap = (e) => {
     if (!tapMode || !result || busy) return;
-    const img = e.currentTarget;
-    const rect = img.getBoundingClientRect();
-    const nw = img.naturalWidth, nh = img.naturalHeight;
-    if (!nw || !nh) return;
-    const sc = Math.min(rect.width / nw, rect.height / nh);
-    const ox = (rect.width - nw * sc) / 2, oy = (rect.height - nh * sc) / 2;
-    const ax = (e.clientX - rect.left - ox) / sc, ay = (e.clientY - rect.top - oy) / sc;
-    if (ax < 0 || ay < 0 || ax > nw || ay > nh) return;
-    // piksel kanvas -> satuan viewBox (= piksel gambar kerja) -> koordinat sumber
-    const sx = (ax * result.layout.W) / nw - result.layout.originX;
-    const sy = (ay * result.layout.H) / nh - result.layout.originY;
+    // bingkai pratinjau mengikuti rasio kanvas SVG persis (tanpa letterbox): layar -> satuan viewBox -> koordinat sumber
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const sx = ((e.clientX - rect.left) / rect.width) * result.layout.W - result.layout.originX;
+    const sy = ((e.clientY - rect.top) / rect.height) * result.layout.H - result.layout.originY;
     if (sx < 0 || sy < 0 || sx >= result.w || sy >= result.h) return;
     // radius jepret ~14 pt layar (ujung jari), dalam pecahan sisi panjang gambar kerja
-    const pxPerPt = result.layout.W / nw / sc;
+    const pxPerPt = result.layout.W / rect.width;
     const r = (14 * pxPerPt) / Math.max(result.w, result.h);
     const next = [...seeds, [sx / result.w, sy / result.h, r]];
     setSeeds(next);
     run(next);
   };
+  const spots = result?.hotspots?.spots || [];
+  const outlineHtml = useMemo(() => (result && outline ? outlineSvg(result.svg).svg : ''), [result, outline]);
+  const checklist = useMemo(() => (result ? adobeChecklist(result, { maxNodes, maxColors }) : null), [result, maxNodes, maxColors]);
+  const focusSpot = (i) => { setTapMode(false); setShowSpots(true); setZoom(8); setFocus(i); };
+  // geser kotak pratinjau supaya bagian rawan yang dipilih ada di tengah
+  useEffect(() => {
+    if (focus < 0 || !result || !spots[focus]) return undefined;
+    const id = requestAnimationFrame(() => {
+      const box = boxRef.current, inner = box?.firstElementChild;
+      if (!box || !inner) return;
+      const s = spots[focus], k = inner.clientWidth / result.layout.W;
+      box.scrollLeft = (s.x + s.w / 2) * k - box.clientWidth / 2;
+      box.scrollTop = (s.y + s.h / 2) * k - box.clientHeight / 2;
+    });
+    return () => cancelAnimationFrame(id);
+  }, [focus, zoom, result]); // eslint-disable-line
   const undoSeed = () => { const next = seeds.slice(0, -1); setSeeds(next); run(next); };
   const resetSeeds = () => { setSeeds([]); run([]); };
 
@@ -385,21 +407,54 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
             </div>
             <div className="space-y-1">
               <div className={`text-[10px] uppercase tracking-wider ${sub}`}>SVG hasil trace</div>
-              <div className={`rounded-xl border border-white/10 min-h-[120px] ${zoom > 1 ? 'overflow-auto max-h-[420px]' : 'overflow-hidden'}`} style={CHECKER}>
-                {result ? <img src={result.svgUrl} alt="svg" onClick={onPreviewTap} style={zoom > 1 ? { width: `${zoom * 100}%`, maxWidth: 'none' } : undefined} className={`${zoom > 1 ? 'block' : 'w-full max-h-[360px]'} object-contain ${tapMode ? 'cursor-crosshair' : ''}`} /> : <div className={`py-10 text-center text-xs ${sub}`}>Belum ada hasil</div>}
+              <div ref={boxRef} className={`rounded-xl border border-white/10 min-h-[120px] ${zoom > 1 ? 'overflow-auto max-h-[420px]' : 'overflow-hidden'}`} style={CHECKER}>
+                {result ? (
+                  <div className="relative mx-auto" style={{ width: zoom > 1 ? `${zoom * 100}%` : `min(100%, ${Math.round((360 * result.layout.W) / result.layout.H)}px)`, aspectRatio: `${result.layout.W} / ${result.layout.H}` }}>
+                    {outline
+                      ? <div onClick={onPreviewTap} className={`absolute inset-0 ${tapMode ? 'cursor-crosshair' : ''}`} dangerouslySetInnerHTML={{ __html: outlineHtml }} />
+                      : <img src={result.svgUrl} alt="svg" onClick={onPreviewTap} className={`absolute inset-0 w-full h-full ${tapMode ? 'cursor-crosshair' : ''}`} />}
+                    {showSpots && spots.map((sp, i) => (
+                      <button key={i} type="button" aria-label={`Bagian rawan ${i + 1}`} onClick={() => focusSpot(i)}
+                        className={`absolute rounded-md border-2 ${focus === i ? 'border-amber-400 bg-amber-400/10' : 'border-rose-500/90'} ${tapMode ? 'pointer-events-none' : ''}`}
+                        style={{ left: `${(sp.x / result.layout.W) * 100}%`, top: `${(sp.y / result.layout.H) * 100}%`, width: `${(sp.w / result.layout.W) * 100}%`, height: `${(sp.h / result.layout.H) * 100}%` }}>
+                        <span className="absolute -top-[18px] -left-[2px] min-w-[16px] px-1 rounded bg-rose-500 text-white text-[9px] font-bold leading-4">{i + 1}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : <div className={`py-10 text-center text-xs ${sub}`}>Belum ada hasil</div>}
               </div>
-              {result && removeBg && (
+              {result && (
                 <div className="space-y-1.5 pt-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button onClick={() => setTapMode((v) => !v)} className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border ${tapMode ? 'bg-amber-500 text-slate-950 border-amber-400' : 'border-white/15'}`}>
-                      <MousePointerClick className="w-3.5 h-3.5" /> {tapMode ? 'Mode ketuk aktif' : 'Ketuk untuk buang/kembalikan'}
+                    <button onClick={() => setOutline((v) => !v)} className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border ${outline ? 'bg-cyan-500 text-slate-950 border-cyan-400' : 'border-white/15'}`}>
+                      <PenTool className="w-3.5 h-3.5" /> {outline ? 'Outline aktif' : 'Outline'}
                     </button>
-                    <button onClick={() => setZoom((z) => (z === 1 ? 2 : z === 2 ? 4 : 1))} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] font-semibold">Perbesar {zoom}x</button>
-                    {seeds.length > 0 && <>
+                    <button onClick={() => setZoom((z) => ZOOMS[(ZOOMS.indexOf(z) + 1) % ZOOMS.length])} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] font-semibold">Perbesar {zoom}x</button>
+                    {result.hotspots && (
+                      <button onClick={() => setShowSpots((v) => !v)} disabled={!spots.length} className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border disabled:opacity-60 ${spots.length ? (showSpots ? 'border-rose-500/60 text-rose-300' : 'border-white/15') : 'border-emerald-500/40 text-emerald-400'}`}>
+                        <ScanSearch className="w-3.5 h-3.5" /> {spots.length ? `${showSpots ? 'Sembunyikan' : 'Tampilkan'} rawan (${spots.length})` : 'Tidak ada bagian rawan'}
+                      </button>
+                    )}
+                    {removeBg && (
+                      <button onClick={() => setTapMode((v) => !v)} className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border ${tapMode ? 'bg-amber-500 text-slate-950 border-amber-400' : 'border-white/15'}`}>
+                        <MousePointerClick className="w-3.5 h-3.5" /> {tapMode ? 'Mode ketuk aktif' : 'Ketuk untuk buang/kembalikan'}
+                      </button>
+                    )}
+                    {removeBg && seeds.length > 0 && <>
                       <button onClick={undoSeed} disabled={busy} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] flex items-center gap-1 disabled:opacity-50"><Undo2 className="w-3.5 h-3.5" /> Batal</button>
                       <button onClick={resetSeeds} disabled={busy} className="min-h-[36px] px-3 rounded-lg border border-white/15 text-[11px] disabled:opacity-50">Reset ({seeds.length})</button>
                     </>}
                   </div>
+                  {spots.length > 0 && showSpots && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`text-[10px] ${sub}`}>Lihat dari dekat:</span>
+                      {spots.map((_, i) => (
+                        <button key={i} onClick={() => focusSpot(i)} className={`min-h-[32px] min-w-[32px] px-2 rounded-lg text-[11px] font-bold border ${focus === i ? 'bg-amber-400 text-slate-950 border-amber-300' : 'border-rose-500/50 text-rose-300'}`}>{i + 1}</button>
+                      ))}
+                    </div>
+                  )}
+                  {spots.length > 0 && showSpots && <p className={`text-[10px] ${sub}`}>Kotak merah = tepi yang tidak ada di gambar asli (cuilan, benjol, batas warna di dalam garis) atau garis asli yang hilang/terpotong. Ketuk nomornya untuk zoom 8x ke situ. Gelombang halus di bawah ~2 px tidak tertangkap: cek dengan Outline.</p>}
+                  {outline && <p className={`text-[10px] ${sub}`}>Outline: garis biru = path, titik merah = titik jangkar. Titik yang menumpuk rapat atau garis yang berkelok = bagian yang perlu dirapikan.</p>}
                   {tapMode && <p className={`text-[10px] ${sub}`}>Ketuk bidang putih yang seharusnya transparan (mis. sela di bawah bus) untuk membuangnya, atau ketuk area kosong yang ikut terbuang untuk mengembalikannya. Ketukan yang meleset ke garis/roda otomatis menempel ke sela putih terdekat. Untuk sela kecil, perbesar dulu (2x/4x) lalu geser. Garis tepi tidak bisa terhapus lewat ketukan.</p>}
                 </div>
               )}
@@ -422,8 +477,39 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
                   {warnings.map((w, i) => <li key={i} className="text-[11px] text-amber-400 flex gap-1.5"><AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />{w}</li>)}
                 </ul>
               ) : (
-                <p className="text-[11px] text-emerald-400 flex gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />Lolos pemeriksaan otomatis. Tetap buka di Illustrator/Inkscape dan cek manual sebelum unggah.</p>
+                <p className="text-[11px] text-emerald-400 flex gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />Lolos pemeriksaan otomatis. Selesaikan daftar periksa di bawah sebelum unggah.</p>
               )}
+              {checklist && (() => {
+                const manualDone = checklist.manual.filter((m) => checked[m.id]).length;
+                const autoOk = checklist.auto.filter((c) => c.ok).length;
+                return (
+                  <div className={`rounded-xl border p-3 space-y-2 ${isDark ? 'border-white/10 bg-white/[0.04]' : 'border-slate-200 bg-white/60'}`}>
+                    <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                      <span className="flex items-center gap-1.5"><ListChecks className="w-4 h-4 text-cyan-400" /> Cek sebelum unggah Adobe Stock</span>
+                      <span className={chip(autoOk === checklist.auto.length && manualDone === checklist.manual.length)}>{autoOk + manualDone}/{checklist.auto.length + checklist.manual.length}</span>
+                    </div>
+                    <ul className="space-y-1">
+                      {checklist.auto.map((c) => (
+                        <li key={c.id} className={`text-[11px] flex gap-1.5 ${c.ok ? 'text-emerald-400' : 'text-amber-400'}`}>
+                          {c.ok ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />}
+                          {c.id === 'spots' && !c.ok && spots.length ? <button onClick={() => focusSpot(0)} className="underline text-left">{c.label}</button> : c.label}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className={`text-[10px] uppercase tracking-wider ${sub}`}>Centang sendiri</div>
+                    <ul className="space-y-0.5">
+                      {checklist.manual.map((m) => (
+                        <li key={m.id}>
+                          <button onClick={() => setChecked((v) => ({ ...v, [m.id]: !v[m.id] }))} className="w-full min-h-[36px] text-left text-[11px] flex items-center gap-2">
+                            {checked[m.id] ? <CheckSquare className="w-4 h-4 shrink-0 text-emerald-400" /> : <Square className={`w-4 h-4 shrink-0 ${sub}`} />}
+                            <span className={checked[m.id] ? 'text-emerald-400' : ''}>{m.label}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
               <div className="grid grid-cols-2 gap-2">
                 <button onClick={() => saveBlob(result.svgBlob, `${name}_gabungan.svg`)} className="min-h-[44px] rounded-xl bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"><Download className="w-4 h-4" /> SVG gabungan</button>
                 <button onClick={downloadJpg} className="min-h-[44px] rounded-xl border border-white/15 text-xs font-semibold flex items-center justify-center gap-1.5"><Download className="w-4 h-4" /> Pratinjau JPG</button>
@@ -444,7 +530,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
           <div className={`rounded-xl border p-3 text-[11px] leading-relaxed space-y-1 ${isDark ? 'border-white/10 bg-slate-950/60' : 'border-slate-200 bg-slate-50'}`}>
             <div className="font-semibold">Catatan Adobe Stock (Vector, konten AI)</div>
             <div className={sub}>
-              Terima format AI/EPS/SVG (bukan ZIP/JPEG). Hasil AI harus dirapikan agar semudah diedit seperti vektor biasa. Wajib centang &quot;Created using generative AI tools&quot; saat unggah. Angka batas titik dan warna di atas hanya asumsi, bukan aturan resmi Adobe. Cek halaman syarat teknis vektor Adobe sebelum unggah massal, dan uji 5 file dulu.
+              Terima format AI/EPS/SVG (bukan ZIP/JPEG); SVG dari sini bisa langsung diunggah. Hasil AI harus dirapikan agar semudah diedit seperti vektor biasa. Wajib centang &quot;Created using generative AI tools&quot; saat unggah. Angka batas titik dan warna di atas hanya asumsi, bukan aturan resmi Adobe. Cek halaman syarat teknis vektor Adobe sebelum unggah massal, dan uji 5 file dulu.
             </div>
           </div>
         </>
