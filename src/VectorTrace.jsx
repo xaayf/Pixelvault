@@ -43,6 +43,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   const [bgTol, setBgTol] = useState(8);
   const [shadow, setShadow] = useState(true);
   const [holes, setHoles] = useState(false);
+  const [gradient, setGradient] = useState(false);
   const [ratio, setRatio] = useState('asli');
   const [smoothness, setSmoothness] = useState('seimbang');
   const [edge, setEdge] = useState(1400);
@@ -65,7 +66,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
   // Deteksi otomatis: ukur karakter gambar (sisi pendek 800 px) lalu isi pengaturan. Mengubah kontrol manual mematikan mode otomatis.
   const applySettings = (st) => {
     if (!st) return;
-    setColors(st.colors); setEdge(st.edge); setSmoothness(st.smoothness); setBgTol(st.bgTol); setRemoveBg(st.removeBg); setShadow(st.shadow); setHoles(!!st.holes);
+    setColors(st.colors); setEdge(st.edge); setSmoothness(st.smoothness); setBgTol(st.bgTol); setRemoveBg(st.removeBg); setShadow(st.shadow); setHoles(!!st.holes); setGradient(!!st.gradient);
   };
   const autoRef = useRef(true);
   useEffect(() => { autoRef.current = auto; }, [auto]);
@@ -144,7 +145,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
         worker.onmessage = (ev) => (ev.data.ok ? res(ev.data) : rej(new Error(ev.data.error)));
         worker.onerror = (ev) => rej(new Error(ev.message || 'Worker gagal'));
         const copy = src.data.buffer.slice(0);
-        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
+        worker.postMessage({ id, width: w, height: h, buffer: copy, opts: { colors, detail, removeBg, bgTol, shadow, holes, gradient, ratio, smoothness, limits: { maxNodes, maxColors } } }, [copy]);
       });
       worker.terminate();
       workerRef.current = null;
@@ -309,6 +310,10 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
               <span className={sub}>Rasio kanvas SVG</span>
               <GlassSelect isDark={isDark} ariaLabel="Rasio kanvas SVG" value={ratio} onChange={setRatio} options={Object.entries(RATIOS).map(([k, v]) => ({ value: k, label: v.label }))} />
             </label>
+            <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${smoothness === 'tangga' ? 'opacity-40' : ''}`}>
+              <input type="checkbox" checked={gradient} disabled={smoothness === 'tangga'} onChange={(e) => man(setGradient)(e.target.checked)} className="w-5 h-5" />
+              <span>Isi gradien (gradasi halus, bukan pita)</span>
+            </label>
             <label className="text-[11px] flex items-center gap-2 min-h-[40px]">
               <input type="checkbox" checked={removeBg} onChange={(e) => man(setRemoveBg)(e.target.checked)} className="w-5 h-5" />
               <span>Buang latar otomatis</span>
@@ -358,6 +363,7 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
                 <span className={chip(result.stats.nodes <= maxNodes)}>{result.stats.nodes} titik</span>
                 <span className={chip(result.stats.colors <= maxColors)}>{result.stats.colors} warna</span>
                 <span className={chip(true)}>{result.stats.paths} path</span>
+                {result.stats.gradients > 0 && <span className={chip(true)}>{result.stats.gradients} gradien</span>}
                 <span className={chip(true)}>{(result.stats.bytes / 1024).toFixed(1)} KB</span>
                 {result.diff != null && <span className={chip(result.diff <= 0.09)}>selisih {(result.diff * 100).toFixed(1)}%</span>}
                 <span className={chip(!result.stats.hasRaster)}>{result.stats.hasRaster ? 'ada raster' : 'tanpa raster'}</span>

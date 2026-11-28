@@ -24,6 +24,7 @@ export default function BatchTrace({ isDark }) {
   const [smoothness, setSmoothness] = useState('seimbang');
   const [ratio, setRatio] = useState('asli');
   const [removeBg, setRemoveBg] = useState(true);
+  const [gradient, setGradient] = useState(false);
   const [maxColors, setMaxColors] = useState(DEFAULT_LIMITS.maxColors);
   const [running, setRunning] = useState(false);
   const stopRef = useRef(false);
@@ -64,7 +65,7 @@ export default function BatchTrace({ isDark }) {
       if (stopRef.current) { patch(it.id, { status: 'batal' }); continue; }
       try {
         const img = await loadImage(it.url);
-        let settings = { colors, edge, smoothness, removeBg, bgTol: 8, shadow: true, holes: false };
+        let settings = { colors, edge, smoothness, removeBg, bgTol: 8, shadow: true, holes: false, gradient };
         let profile = null;
         if (auto) {
           patch(it.id, { status: 'analisis', error: '' });
@@ -142,6 +143,10 @@ export default function BatchTrace({ isDark }) {
             <input type="checkbox" checked={removeBg} disabled={auto || running} onChange={(e) => setRemoveBg(e.target.checked)} className="w-5 h-5" />
             <span>Buang latar otomatis</span>
           </label>
+          <label className={`text-[11px] flex items-center gap-2 min-h-[40px] ${auto ? 'opacity-40' : ''}`}>
+            <input type="checkbox" checked={gradient} disabled={auto || running} onChange={(e) => setGradient(e.target.checked)} className="w-5 h-5" />
+            <span>Isi gradien</span>
+          </label>
           <label className="text-[11px] space-y-1">
             <span className={sub}>Rasio kanvas SVG</span>
             <GlassSelect isDark={isDark} ariaLabel="Rasio kanvas batch" value={ratio} onChange={setRatio} options={Object.entries(RATIOS).map(([k, v]) => ({ value: k, label: v.label }))} />
@@ -189,7 +194,7 @@ export default function BatchTrace({ isDark }) {
                     {it.objects.length} objek · maks {Math.max(...it.objects.map((o) => o.nodes))} titik/objek · maks {Math.max(...it.objects.map((o) => o.colors))} warna/objek
                   </div>
                 )}
-                {it.settings && <div className={`text-[10px] ${sub}`}>{it.profile ? `${it.profile} · ` : ''}{it.settings.edge}px · {it.settings.colors} warna · {it.settings.smoothness}</div>}
+                {it.settings && <div className={`text-[10px] ${sub}`}>{it.profile ? `${it.profile} · ` : ''}{it.settings.edge}px · {it.settings.colors} warna · {it.settings.smoothness}{it.settings.gradient ? ' · gradien' : ''}</div>}
                 {it.status === 'selesai' && it.objects.some((o) => o.colors > maxColors) && <div className="text-[10px] text-amber-400">Ada objek melebihi {maxColors} warna.</div>}
               </div>
               <button onClick={() => remove(it.id)} disabled={running} aria-label={`Hapus ${it.name}`} className="w-9 h-9 shrink-0 rounded-lg border border-white/10 flex items-center justify-center disabled:opacity-30"><X className="w-4 h-4" /></button>

@@ -474,14 +474,16 @@ export function analyzeSvg(svg, limits = DEFAULT_LIMITS) {
   });
   const bytes = svg.length;
   const hasRaster = /<image\b/i.test(svg);
-  const hasEffects = /<(?:filter|mask|clipPath|linearGradient|radialGradient)\b/i.test(svg) || /(?<![-\w])opacity="(?!1")/i.test(svg);
+  // gradien linear sengaja dipakai mode isi gradien; yang dihitung efek hanya filter/mask/clip/radial/transparansi
+  const hasEffects = /<(?:filter|mask|clipPath|radialGradient)\b/i.test(svg) || /(?<![-\w])opacity="(?!1")/i.test(svg);
+  const gradients = (svg.match(/<linearGradient\b/g) || []).length;
   const warnings = [];
   if (hasRaster) warnings.push('SVG memuat gambar raster tertanam. Adobe menolak ini.');
-  if (hasEffects) warnings.push('SVG memuat efek (filter/mask/gradasi/transparansi). Sebaiknya hanya fill solid.');
+  if (hasEffects) warnings.push('SVG memuat efek (filter/mask/gradasi radial/transparansi). Sebaiknya hanya fill solid atau gradien linear.');
   if (nodes > limits.maxNodes) warnings.push(`Jumlah titik ${nodes} melewati batas ${limits.maxNodes}. Kurangi detail atau jumlah warna agar mudah diedit.`);
   if (fills.size > limits.maxColors) warnings.push(`Jumlah warna ${fills.size} melewati ${limits.maxColors}. Gaya datar biasanya cukup dengan sedikit warna.`);
   if (paths.length === 0) warnings.push('Tidak ada path hasil trace. Coba naikkan toleransi latar atau tambah warna.');
-  return { paths: paths.length, nodes, colors: fills.size, bytes, hasRaster, hasEffects, warnings };
+  return { paths: paths.length, nodes, colors: fills.size, gradients, bytes, hasRaster, hasEffects, warnings };
 }
 
 // Kanvas keluaran: isi (union kotak objek) + margin, diperbesar ke rasio yang diminta lalu dipusatkan.
@@ -574,7 +576,7 @@ function smoothOuterRing(lab, cw, ch, K) {
 }
 
 // Komponen terhubung kecil (bintik) digabung ke label tetangga yang paling banyak menyentuhnya.
-function despeckle(lab, cw, ch, K, minArea) {
+function despeckle(lab, cw, ch, K, minArea, accept = null) {
   const seen = new Uint8Array(cw * ch);
   const stack = new Int32Array(cw * ch);
   const cnt = new Int32Array(K + 1);
@@ -603,7 +605,7 @@ function despeckle(lab, cw, ch, K, minArea) {
     }
     let best = -2, bc = 0;
     for (let c = 0; c <= K; c++) if (cnt[c] > bc) { bc = cnt[c]; best = c === K ? -1 : c; }
-    if (best !== -2) for (const p of members) lab[p] = best;
+    if (best !== -2 && (!accept || accept(best))) for (const p of members) lab[p] = best;
   }
 }
 
@@ -639,6 +641,8 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
     }
   }
   const up = new Int16Array(W * H);
+  // warna pembanding: warna palet, atau warna gradien di titik itu untuk lapisan bergradasi
+  const colAt = (c, fx, fy) => (pal[c].grad ? pal[c].grad.labAt(fx, fy) : pal[c].lab);
   const cand = [0, 0, 0, 0];
   const wt = [0, 0, 0, 0];
   const pidx = [0, 0, 0, 0];
@@ -669,14 +673,14 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
       L /= sw; A /= sw; B /= sw;
       let best = base, bd = Infinity;
       for (let u = 0; u < nc; u++) {
-        const qa = pal[cand[u]].lab;
+        const qa = colAt(cand[u], fx, fy);
         const d0 = (L - qa[0]) ** 2 + (A - qa[1]) ** 2 + (B - qa[2]) ** 2;
         if (d0 < bd) { bd = d0; best = cand[u]; }
       }
       for (let u = 0; u < nc; u++) {
-        const qa = pal[cand[u]].lab;
+        const qa = colAt(cand[u], fx, fy);
         for (let v = u + 1; v < nc; v++) {
-          const qb = pal[cand[v]].lab;
+          const qb = colAt(cand[v], fx, fy);
           const ex = qb[0] - qa[0], ey = qb[1] - qa[1], ez = qb[2] - qa[2];
           const len2 = ex * ex + ey * ey + ez * ez;
           if (len2 < 1) continue;
@@ -691,6 +695,161 @@ function refineLabels(lab, cw, ch, f, pal, { data, w, x0, y0 }) {
     }
   }
   return up;
+}
+
+// ---------- isi gradien ----------
+// Gradasi halus yang dikuantisasi jadi beberapa warna palet tampak sebagai pita bergaris. Di sini pita-pita itu disatukan
+// lagi: dua piksel bertetangga dengan label berbeda digabung bila warna sumbernya nyaris sama (batas pita tidak terlihat
+// di gambar asli, dE < BAND_DE) dan warna paletnya masih sekeluarga. Tepi sungguhan (garis hitam, batas antarwarna) punya
+// lompatan warna besar per piksel, jadi tidak tergabung. Tiap gabungan yang melibatkan >= 2 label lalu diisi linearGradient:
+// arah = arah perubahan warna terbesar (vektor eigen utama dari gradien per kanal), titik warna = rata-rata piksel per
+// irisan sepanjang arah itu. Koordinat gradien = koordinat lokal objek (sama dengan path), gradientUnits userSpaceOnUse.
+const BAND_DE = 3.2;
+const hex2 = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+function gradientLayers(lab, cw, ch, pal, { data, w, x0, y0 }, gid) {
+  const N = cw * ch;
+  const L3 = new Float32Array(N * 3);
+  const t3 = [0, 0, 0];
+  for (let p = 0; p < N; p++) {
+    if (lab[p] < 0) continue;
+    const i = (((p / cw) | 0) + y0) * w * 4 + ((p % cw) + x0) * 4;
+    rgb2lab(data[i], data[i + 1], data[i + 2], t3);
+    L3[p * 3] = t3[0]; L3[p * 3 + 1] = t3[1]; L3[p * 3 + 2] = t3[2];
+  }
+  const par = new Int32Array(N);
+  for (let p = 0; p < N; p++) par[p] = p;
+  const find = (i) => { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+  const uni = (a, b) => { a = find(a); b = find(b); if (a !== b) par[a] = b; };
+  const de = (p, q) => Math.hypot(L3[p * 3] - L3[q * 3], L3[p * 3 + 1] - L3[q * 3 + 1], L3[p * 3 + 2] - L3[q * 3 + 2]);
+  const palDe = (a, b) => Math.hypot(pal[a].lab[0] - pal[b].lab[0], pal[a].lab[1] - pal[b].lab[1], pal[a].lab[2] - pal[b].lab[2]);
+  const link = (p, q) => {
+    const a = lab[p], b = lab[q];
+    if (a < 0 || b < 0) return;
+    if (a === b) { uni(p, q); return; }
+    if (palDe(a, b) < 40 && de(p, q) < BAND_DE) uni(p, q);
+  };
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const p = y * cw + x;
+      if (x < cw - 1) link(p, p + 1);
+      if (y < ch - 1) link(p, p + cw);
+    }
+  }
+  // kumpulkan region: label apa saja yang dikandungnya
+  const info = new Map();
+  for (let p = 0; p < N; p++) {
+    if (lab[p] < 0) continue;
+    const r = find(p);
+    let e = info.get(r);
+    if (!e) { e = { n: 0, labels: new Set(), pix: [] }; info.set(r, e); }
+    e.n++; e.labels.add(lab[p]); e.pix.push(p);
+  }
+  const out = new Int16Array(lab);
+  const pal2 = pal.slice();
+  let made = 0;
+  // Satu gradien linear per bagian. Cocok (selisih rata-rata <= FIT_OK) -> pakai. Tidak cocok -> belah label region jadi dua
+  // menurut kecerahan palet (mis. kartu ivory vs huruf A cyan, sisi terang vs gelap pita berbayang) lalu coba lagi, maks 3
+  // tingkat. Bagian yang tetap tidak cocok atau tinggal satu label kembali ke warna palet solid.
+  const FIT_OK = 8.5;
+  const fit = (pc) => {
+    const n = pc.length;
+    let mx = 0, my = 0;
+    for (const p of pc) { mx += p % cw; my += (p / cw) | 0; }
+    mx /= n; my /= n;
+    let sxx = 0, sxy = 0, syy = 0;
+    const sc = [[0, 0], [0, 0], [0, 0]], mc = [0, 0, 0];
+    for (const p of pc) for (let c = 0; c < 3; c++) mc[c] += L3[p * 3 + c];
+    for (let c = 0; c < 3; c++) mc[c] /= n;
+    for (const p of pc) {
+      const dx = (p % cw) - mx, dy = ((p / cw) | 0) - my;
+      sxx += dx * dx; sxy += dx * dy; syy += dy * dy;
+      for (let c = 0; c < 3; c++) { const v = L3[p * 3 + c] - mc[c]; sc[c][0] += v * dx; sc[c][1] += v * dy; }
+    }
+    const det = sxx * syy - sxy * sxy;
+    if (Math.abs(det) < 1e-6) return null;
+    // gradien per kanal g_c = Sigma_pos^-1 * cov(c, pos); arah = vektor eigen utama dari sum g_c g_c^T
+    let a11 = 0, a12 = 0, a22 = 0;
+    for (let c = 0; c < 3; c++) {
+      const gx = (syy * sc[c][0] - sxy * sc[c][1]) / det, gy = (sxx * sc[c][1] - sxy * sc[c][0]) / det;
+      a11 += gx * gx; a12 += gx * gy; a22 += gy * gy;
+    }
+    const th = 0.5 * Math.atan2(2 * a12, a11 - a22);
+    const dx = Math.cos(th), dy = Math.sin(th);
+    const ts = new Float32Array(n);
+    pc.forEach((p, k) => { ts[k] = ((p % cw) - mx) * dx + (((p / cw) | 0) - my) * dy; });
+    const sorted = Float32Array.from(ts).sort();
+    const tmin = sorted[Math.floor(n * 0.02)], tmax = sorted[Math.floor(n * 0.98)];
+    if (tmax - tmin < 3) return null;
+    // titik warna: rata-rata per irisan, dalam sRGB (SVG menginterpolasi di sRGB)
+    const S = Math.max(3, Math.min(7, Math.round((tmax - tmin) / 25) + 2));
+    const acc = Array.from({ length: S }, () => [0, 0, 0, 0]);
+    pc.forEach((p, k) => {
+      const u = Math.max(0, Math.min(1, (ts[k] - tmin) / (tmax - tmin)));
+      const bi = Math.min(S - 1, Math.round(u * (S - 1)));
+      const wgt = 1 - Math.abs(u * (S - 1) - bi);
+      const i = ((((p / cw) | 0) + y0) * w + ((p % cw) + x0)) * 4;
+      acc[bi][0] += data[i] * wgt; acc[bi][1] += data[i + 1] * wgt; acc[bi][2] += data[i + 2] * wgt; acc[bi][3] += wgt;
+    });
+    const stops = [];
+    acc.forEach((q, bi) => { if (q[3] > 0.5) stops.push({ o: bi / (S - 1), rgb: [q[0] / q[3], q[1] / q[3], q[2] / q[3]] }); });
+    if (stops.length < 2) return null;
+    const labs = stops.map((st) => { const o = [0, 0, 0]; rgb2lab(Math.round(st.rgb[0]), Math.round(st.rgb[1]), Math.round(st.rgb[2]), o); return o; });
+    let span = 0;
+    for (let i = 1; i < labs.length; i++) span = Math.max(span, Math.hypot(labs[i][0] - labs[0][0], labs[i][1] - labs[0][1], labs[i][2] - labs[0][2]));
+    const labAt = (fx, fy) => {
+      const u = Math.max(0, Math.min(1, ((fx - mx) * dx + (fy - my) * dy - tmin) / (tmax - tmin)));
+      let i = 0;
+      while (i < stops.length - 2 && stops[i + 1].o < u) i++;
+      const sa = stops[i], sb = stops[i + 1];
+      const k = sb.o > sa.o ? Math.max(0, Math.min(1, (u - sa.o) / (sb.o - sa.o))) : 0;
+      const la = labs[i], lb = labs[i + 1];
+      return [la[0] + (lb[0] - la[0]) * k, la[1] + (lb[1] - la[1]) * k, la[2] + (lb[2] - la[2]) * k];
+    };
+    const stepK = Math.max(1, Math.floor(n / 3000));
+    let err = 0, cnt = 0;
+    for (let k = 0; k < n; k += stepK) {
+      const p = pc[k], m = labAt(p % cw, (p / cw) | 0), q = p * 3;
+      err += Math.hypot(m[0] - L3[q], m[1] - L3[q + 1], m[2] - L3[q + 2]);
+      cnt++;
+    }
+    return { mx, my, dx, dy, tmin, tmax, stops, span, labAt, err: err / cnt };
+  };
+  const emit = (pc, g) => {
+    const id = `${gid}-${made}`;
+    const X1 = g.mx + g.dx * g.tmin, Y1 = g.my + g.dy * g.tmin, X2 = g.mx + g.dx * g.tmax, Y2 = g.my + g.dy * g.tmax;
+    const mean = g.stops[g.stops.length >> 1].rgb;
+    // koordinat lokal objek: piksel (x,y) berpusat di x+0.5 dalam koordinat path
+    const def = `<linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="${fmt(X1 + 0.5)}" y1="${fmt(Y1 + 0.5)}" x2="${fmt(X2 + 0.5)}" y2="${fmt(Y2 + 0.5)}">${g.stops.map((st) => `<stop offset="${+st.o.toFixed(3)}" stop-color="#${st.rgb.map(hex2).join('')}"/>`).join('')}</linearGradient>`;
+    const ml = [0, 0, 0];
+    rgb2lab(Math.round(mean[0]), Math.round(mean[1]), Math.round(mean[2]), ml);
+    const idx = pal2.length;
+    pal2.push({ r: Math.round(mean[0]), g: Math.round(mean[1]), b: Math.round(mean[2]), a: 255, lab: ml, grad: { id, def, labAt: g.labAt } });
+    for (const p of pc) out[p] = idx;
+    made++;
+  };
+  const queue = [];
+  for (const e of info.values()) if (e.labels.size >= 2 && e.n >= 60) queue.push({ pc: e.pix, labels: [...e.labels], depth: 0 });
+  while (queue.length && pal2.length < 32000) {
+    const it = queue.pop();
+    const g = it.pc.length >= 60 && it.labels.length >= 2 ? fit(it.pc) : null;
+    if (g && g.span >= 6 && g.err <= FIT_OK) { emit(it.pc, g); continue; }
+    if (it.depth >= 3 || it.labels.length < 3) {
+      // dua label tersisa: masih boleh dipakai bila selisihnya wajar (pita dua warna)
+      if (g && g.span >= 6 && g.err <= FIT_OK * 1.4 && it.labels.length === 2) emit(it.pc, g);
+      continue;
+    }
+    // belah menurut kecerahan palet: ambang = median berbobot jumlah piksel
+    const cntL = new Map();
+    for (const p of it.pc) cntL.set(lab[p], (cntL.get(lab[p]) || 0) + 1);
+    const ls = it.labels.slice().sort((u, v) => pal[u].lab[0] - pal[v].lab[0]);
+    let half = 0, cut = 1;
+    for (let i = 0; i < ls.length - 1; i++) { half += cntL.get(ls[i]) || 0; cut = i + 1; if (half >= it.pc.length / 2) break; }
+    const lo = new Set(ls.slice(0, cut)), hi = new Set(ls.slice(cut));
+    const pcLo = it.pc.filter((p) => lo.has(lab[p])), pcHi = it.pc.filter((p) => hi.has(lab[p]));
+    if (lo.size >= 1) queue.push({ pc: pcLo, labels: [...lo], depth: it.depth + 1 });
+    if (hi.size >= 1) queue.push({ pc: pcHi, labels: [...hi], depth: it.depth + 1 });
+  }
+  return { lab: out, pal: pal2, count: made };
 }
 
 function traceStacked(lab, cw, ch, pal, f, tol, blurPx, refine, minSpeck = 3) {
@@ -744,7 +903,10 @@ function traceStacked(lab, cw, ch, pal, f, tol, blurPx, refine, minSpeck = 3) {
       const sd = curvesToPath(curves, map);
       if (sd) d += (d ? ' ' : '') + sd;
     }
-    if (d) out.push(`<path fill="rgb(${pal[c].r},${pal[c].g},${pal[c].b})" fill-rule="evenodd" d="${d}" />`);
+    if (d) {
+      const fill = pal[c].grad ? `url(#${pal[c].grad.id})` : `rgb(${pal[c].r},${pal[c].g},${pal[c].b})`;
+      out.push(`<path fill="${fill}" fill-rule="evenodd" d="${d}" />`);
+    }
   });
   return out;
 }
@@ -803,7 +965,7 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
 export function traceImageData(imgd, opts = {}) {
   const {
     colors = 14, detail = 'sedang', removeBg = true, bgTol = 8, shadow = true, ratio = 'asli', marginRel = 0.06,
-    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false
+    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false, gradient = false
   } = opts;
   const { width: w, height: h, data } = imgd;
   const lvl = DETAIL_LEVELS[detail] || DETAIL_LEVELS.sedang;
@@ -872,7 +1034,19 @@ export function traceImageData(imgd, opts = {}) {
       while (f > 2 && cw * f * ch * f > 4e6) f--;
       smoothOuterRing(lab, cw, ch, pal.length);
       despeckle(lab, cw, ch, pal.length, 8);
-      paths = traceStacked(lab, cw, ch, pal, f, curveTol, curveBlur, refine ? { data, w, x0, y0 } : null);
+      let tl = lab, tp = pal;
+      if (gradient) {
+        const g = gradientLayers(lab, cw, ch, pal, { data, w, x0, y0 }, `gr${o.index}`);
+        if (g.count) {
+          tl = g.lab; tp = g.pal;
+          // bintik sisa pita (sorotan tepi yang tidak ikut tergabung) dilebur ke tetangganya
+          // hanya bintik yang menempel ke bidang gradien; huruf/garis kecil berwarna solid tidak disentuh
+          despeckle(tl, cw, ch, tp.length, 25, (b) => b >= 0 && !!tp[b].grad);
+        }
+      }
+      paths = traceStacked(tl, cw, ch, tp, f, curveTol, curveBlur, refine ? { data, w, x0, y0 } : null);
+      const defs = tp.filter((c) => c.grad).map((c) => c.grad.def);
+      if (defs.length) paths = [`<defs>${defs.join('')}</defs>`, ...paths];
     } else {
       const cd = new Uint8ClampedArray(cw * ch * 4);
       const sd = new Uint8ClampedArray(cw * ch * 4);
@@ -1033,6 +1207,30 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
     for (let p = 0; p < om.length; p++) if (om[p] && qi[p] >= 0) idx[p] = o.index * 32 + qi[p];
   }
   const colors = Math.max(4, Math.min(maxC, natural + 1));
+  // Gradasi terkuantisasi: batas antarlabel yang di gambar asli nyaris tak terlihat (dE sumber < BAND_DE) = pita.
+  // Banyak batas seperti itu -> gambar bergradasi halus -> isi gradien.
+  let soft = 0, edges = 0;
+  {
+    const la = [0, 0, 0], lb = [0, 0, 0];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const p = y * w + x, a = idx[p];
+        if (a < 0) continue;
+        for (const q of [x < w - 1 ? p + 1 : -1, y < h - 1 ? p + w : -1]) {
+          if (q < 0) continue;
+          const b = idx[q];
+          if (b < 0 || b === a || (a >> 5) !== (b >> 5)) continue;
+          edges++;
+          const i = p * 4, j = q * 4;
+          rgb2lab(data[i], data[i + 1], data[i + 2], la); rgb2lab(data[j], data[j + 1], data[j + 2], lb);
+          if (Math.hypot(la[0] - lb[0], la[1] - lb[1], la[2] - lb[2]) < BAND_DE) soft++;
+        }
+      }
+    }
+  }
+  const bandFrac = edges ? soft / edges : 0;
+  // kalibrasi: lembar logo pita gradasi 0,22; lembar kartun bergaris datar 0,03
+  const gradient = bandFrac > 0.12;
   const hw = halfWidths(idx, w, h);
   const vals = [];
   for (let p = 0; p < hw.length; p++) if (idx[p] >= 0) vals.push(hw[p]);
@@ -1084,14 +1282,15 @@ export function analyzeImage(imgd, { limits = DEFAULT_LIMITS, naturalLong = null
   reasons.push(`${natural} warna sungguhan setelah warna mirip digabung`);
   if (objs.length > 1) reasons.push(`${objs.length} objek terpisah`);
   if (holes) reasons.push('latar gelap: lubang sewarna latar ikut dibuang');
+  if (gradient) reasons.push(`gradasi halus terdeteksi (${(bandFrac * 100).toFixed(0)}% batas warna berupa pita): isi gradien`);
   if (profile === 'gradasi') warnings.push('Gambar banyak gradasi/painterly; trace solid-fill akan tampak berbeda dari aslinya. Hasilnya mungkin kurang layak untuk Adobe Stock vector.');
   if (natural > (limits.maxColors || 16)) warnings.push(`Warna sungguhan (${natural}) melebihi batas ${limits.maxColors}; sebagian digabung.`);
   if (bg.ratio < 0.02) warnings.push('Latar polos tidak terdeteksi; seluruh gambar dianggap satu objek.');
 
   return {
     profile,
-    settings: { colors, edge, smoothness, bgTol, removeBg: bg.ratio >= 0.02, shadow: true, holes },
-    metrics: { flatFrac: +flatFrac.toFixed(3), thinFrac: +thinFrac.toFixed(3), hwThin, fitErr: +fitErr.toFixed(2), badFrac: +badFrac.toFixed(3), darkFrac: +darkFrac.toFixed(3), naturalColors: natural, objects: objs.length, bgNoise: noise, bgRatio: +bg.ratio.toFixed(3) },
+    settings: { colors, edge, smoothness, bgTol, removeBg: bg.ratio >= 0.02, shadow: true, holes, gradient },
+    metrics: { flatFrac: +flatFrac.toFixed(3), thinFrac: +thinFrac.toFixed(3), hwThin, fitErr: +fitErr.toFixed(2), badFrac: +badFrac.toFixed(3), bandFrac: +bandFrac.toFixed(3), darkFrac: +darkFrac.toFixed(3), naturalColors: natural, objects: objs.length, bgNoise: noise, bgRatio: +bg.ratio.toFixed(3) },
     reasons, warnings
   };
 }
