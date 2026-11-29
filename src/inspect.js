@@ -3,6 +3,8 @@
 // - findHotspots: bagian hasil trace yang menyimpang jelas dari sumber (benjol, cuil, gerigi) untuk dicek dari dekat.
 // - adobeChecklist: daftar periksa sebelum unggah ke Adobe Stock.
 
+import { sizeChecks } from './adobe.js';
+
 // SVG Outline untuk disisipkan langsung ke DOM (bukan <img>): vector-effect non-scaling-stroke baru konstan di layar
 // bila SVG-nya bagian dokumen. Titik jangkar = subpath panjang nol dengan ujung bulat, jadi ukurannya juga tetap saat zoom.
 export function outlineSvg(svg, { stroke = '#0891b2', node = '#e11d48', nodes = true } = {}) {
@@ -166,7 +168,8 @@ export function adobeChecklist(result, { maxNodes, maxColors }) {
     { id: 'nodes', ok: st.nodes <= maxNodes, label: `${st.nodes} titik (batas ${maxNodes})` },
     { id: 'colors', ok: objColorsOk, label: objColorsOk ? `Warna per objek <= ${maxColors}` : `Ada objek dengan warna > ${maxColors}` },
     { id: 'diff', ok: result.diff == null || result.diff <= 0.09, label: result.diff == null ? 'Selisih dari asli tidak terukur' : `Selisih dari asli ${(result.diff * 100).toFixed(1)}%` },
-    { id: 'spots', ok: spots === 0, warn: spots > 0, label: spots == null ? 'Bagian rawan tidak terukur' : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan` }
+    { id: 'spots', ok: spots === 0, warn: spots > 0, label: spots == null ? 'Bagian rawan tidak terukur' : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan` },
+    ...sizeChecks(result.svg)
   ];
   const manual = [
     { id: 'look', label: 'Sudah dicek dari dekat (zoom 8x)' },
@@ -241,7 +244,7 @@ export function analyzeForeignSvg(svg) {
 }
 
 // Daftar periksa untuk SVG unggahan (tanpa data trace)
-export function svgChecklist(st, { maxNodes, maxColors, hotspots = null, mismatch = false }) {
+export function svgChecklist(st, { maxNodes, maxColors, hotspots = null, mismatch = false, svg = null }) {
   const spots = hotspots ? hotspots.spots.length : null;
   const auto = [
     { id: 'fmt', ok: true, label: 'Format SVG' },
@@ -251,7 +254,8 @@ export function svgChecklist(st, { maxNodes, maxColors, hotspots = null, mismatc
     { id: 'closed', ok: st.open === 0, label: st.open === 0 ? 'Bidang tertutup' : `${st.open} bidang isi belum tertutup` },
     { id: 'nodes', ok: st.nodes <= maxNodes, label: `${st.nodes} titik (batas ${maxNodes})` },
     { id: 'colors', ok: st.colors <= maxColors, label: `${st.colors} warna (batas ${maxColors})` },
-    { id: 'spots', ok: spots === 0, label: spots == null ? (mismatch ? 'Bagian rawan: gambar asli tidak cocok' : 'Bagian rawan: perlu gambar asli') : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan` }
+    { id: 'spots', ok: spots === 0, label: spots == null ? (mismatch ? 'Bagian rawan: gambar asli tidak cocok' : 'Bagian rawan: perlu gambar asli') : spots === 0 ? 'Tidak ada bagian rawan' : `${spots} bagian rawan` },
+    ...(svg ? sizeChecks(svg) : [])
   ];
   const manual = [
     { id: 'look', label: 'Sudah dicek dari dekat (zoom 8x)' },

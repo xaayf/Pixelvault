@@ -3,6 +3,7 @@ import { UploadCloud, Loader2, AlertTriangle, CheckCircle2, ScanSearch, PenTool,
 import { analyzeForeignSvg, svgChecklist, findHotspots, matchObject } from './inspect.js';
 import { DEFAULT_LIMITS, analyzeImage, detectBackground, separateObjects } from './vectorize.js';
 import { loadImage } from './traceRunner.js';
+import { fitArtboard, objName, ADOBE } from './adobe.js';
 
 const ZOOMS = [1, 2, 4, 8];
 const CHECKER = {
@@ -236,7 +237,16 @@ export default function SvgInspect({ isDark }) {
     if (!svgFile || !outline) return '';
     try { return outlineMarkup(svgFile.text, svgFile.stats.viewBox); } catch { return ''; }
   }, [svgFile, outline]);
-  const checklist = useMemo(() => (st ? svgChecklist(st, { maxNodes, maxColors, hotspots, mismatch: /^Tidak cocok/.test(ratioWarn) }) : null), [st, maxNodes, maxColors, hotspots, ratioWarn]);
+  const checklist = useMemo(() => (st ? svgChecklist(st, { maxNodes, maxColors, hotspots, mismatch: /^Tidak cocok/.test(ratioWarn), svg: svgFile?.text }) : null), [st, maxNodes, maxColors, hotspots, ratioWarn, svgFile]);
+  // artboard di luar 15-65 MP: unduh salinan berukuran ~16 MP (isi tidak berubah)
+  const saveFitted = () => {
+    const blob = new Blob([fitArtboard(svgFile.text)], { type: 'image/svg+xml' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = objName(svgFile.name, 1).replace(/_01\.svg$/, `_${ADOBE.targetMP}mp.svg`);
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
   const focusSpot = (i) => { setShowSpots(true); setZoom(8); setFocus(i); };
   useEffect(() => {
     if (focus < 0 || !st || !spots[focus]) return undefined;
@@ -349,7 +359,8 @@ export default function SvgInspect({ isDark }) {
                   {checklist.auto.map((c) => (
                     <li key={c.id} className={`text-[11px] flex gap-1.5 ${c.ok ? 'text-emerald-400' : c.id === 'spots' && !hotspots ? sub : 'text-amber-400'}`}>
                       {c.ok ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />}
-                      {c.id === 'spots' && spots.length ? <button onClick={() => focusSpot(0)} className="underline text-left">{c.label}</button> : c.label}
+                      {c.id === 'spots' && spots.length ? <button onClick={() => focusSpot(0)} className="underline text-left">{c.label}</button>
+                        : c.id === 'mp' && !c.ok ? <button onClick={saveFitted} className="underline text-left">{c.label}. Unduh versi {ADOBE.targetMP} MP</button> : c.label}
                     </li>
                   ))}
                 </ul>

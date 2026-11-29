@@ -4,6 +4,7 @@
 // Murni JS tanpa DOM supaya bisa jalan di Web Worker dan diuji di Node.
 import ImageTracer from 'imagetracerjs';
 import { marchContours, fitLoop, curvesToPath, polyArea } from './curves.js';
+import { ADOBE } from './adobe.js';
 
 export const DETAIL_LEVELS = {
   rendah: { label: 'Rendah (paling ringan)', ltres: 2, qtres: 2, pathomit: 30 },
@@ -13,6 +14,7 @@ export const DETAIL_LEVELS = {
 
 export const RATIOS = {
   asli: { label: 'Asli (rapat ke objek)', value: 0 },
+  '1:1': { label: '1:1', value: 1 },
   '3:2': { label: '3:2', value: 3 / 2 },
   '16:9': { label: '16:9', value: 16 / 9 }
 };
@@ -724,8 +726,9 @@ function layoutCanvas(content, ratio, marginRel) {
 }
 
 const fmt = (n) => +n.toFixed(2);
-function wrapSvg(inner, W, H, artboardLong) {
-  const s = artboardLong / Math.max(W, H);
+// Artboard (width/height) dibuat ~artboardMP megapiksel supaya lolos syarat Adobe 15-65 MP; artboardLong (px sisi panjang) bila diisi.
+function wrapSvg(inner, W, H, artboardMP, artboardLong) {
+  const s = artboardLong ? artboardLong / Math.max(W, H) : Math.sqrt((artboardMP * 1e6) / (W * H));
   return `<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="${Math.round(W * s)}" height="${Math.round(H * s)}" viewBox="0 0 ${fmt(W)} ${fmt(H)}">\n${inner}\n</svg>\n`;
 }
 
@@ -1536,7 +1539,7 @@ function borderInfo(data, labels, w, h, o, x0, y0, cw, ch, pal) {
 export function traceImageData(imgd, opts = {}) {
   const {
     colors = 14, detail = 'sedang', removeBg = true, bgTol = 8, shadow = true, ratio = 'asli', marginRel = 0.06,
-    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardLong = 3000, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false, gradient = false, lineUniform = false
+    smooth = 2, rightAngle = false, smoothness = 'seimbang', artboardMP = ADOBE.targetMP, artboardLong = 0, limits = DEFAULT_LIMITS, mergeDE = MERGE_DE, refine = true, paletteScope = 'objek', holes = false, gradient = false, lineUniform = false
   } = opts;
   const { width: w, height: h, data } = imgd;
   const lvl = DETAIL_LEVELS[detail] || DETAIL_LEVELS.sedang;
@@ -1708,7 +1711,7 @@ export function traceImageData(imgd, opts = {}) {
   const objSvgs = traced.map((t, i) => {
     const content = { x: 0, y: 0, w: t.cw, h: t.ch };
     const L = layoutCanvas(content, ratioVal, marginRel);
-    const svg = wrapSvg(`<g id="objek-${i + 1}" transform="translate(${fmt(L.offX)} ${fmt(L.offY)})">\n${t.paths}\n</g>`, L.W, L.H, artboardLong);
+    const svg = wrapSvg(`<g id="objek-${i + 1}" transform="translate(${fmt(L.offX)} ${fmt(L.offY)})">\n${t.paths}\n</g>`, L.W, L.H, artboardMP, artboardLong);
     return { index: i + 1, bbox: t.o, svg, stats: analyzeSvg(svg, limits) };
   });
 
@@ -1718,7 +1721,7 @@ export function traceImageData(imgd, opts = {}) {
   const content = { x: ux0, y: uy0, w: ux1 - ux0, h: uy1 - uy0 };
   const L = layoutCanvas(content, ratioVal, marginRel);
   const groups = traced.map((t, i) => `<g id="objek-${i + 1}" transform="translate(${t.x0} ${t.y0})">\n${t.paths}\n</g>`).join('\n');
-  const svg = wrapSvg(`<g id="susunan" transform="translate(${fmt(L.offX)} ${fmt(L.offY)})">\n${groups}\n</g>`, L.W, L.H, artboardLong);
+  const svg = wrapSvg(`<g id="susunan" transform="translate(${fmt(L.offX)} ${fmt(L.offY)})">\n${groups}\n</g>`, L.W, L.H, artboardMP, artboardLong);
   const stats = analyzeSvg(svg, limits);
   if (perObject) {
     // Batas warna berlaku per file yang diunggah; tiap objek sudah dicek sendiri. Gabungan memang memuat semua palet.

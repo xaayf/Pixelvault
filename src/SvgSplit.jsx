@@ -3,6 +3,7 @@ import GlassSelect from './GlassSelect.jsx';
 import { Scissors, Archive, Download, AlertTriangle, UploadCloud, X, Loader2 } from 'lucide-react';
 import { splitSvg, SPLIT_RATIOS } from './svgSplit.js';
 import { makeZip } from './zip.js';
+import { objName, slug, metadataCsv } from './adobe.js';
 import { saveBlob, safeName } from './traceRunner.js';
 
 const CHECKER = {
@@ -83,7 +84,8 @@ export default function SvgSplit({ isDark }) {
   const downloadZip = () => {
     const multi = ok.length > 1;
     const out = [];
-    ok.forEach((f) => f.result.objects.forEach((o) => out.push({ name: `${multi ? `${f.name}/` : ''}${f.name}_objek${o.index}.svg`, data: o.svg })));
+    ok.forEach((f) => f.result.objects.forEach((o) => out.push({ name: `${multi ? `${slug(f.name)}/` : ''}${objName(f.name, o.index)}`, data: o.svg })));
+    out.push({ name: 'adobe_stock_metadata.csv', data: metadataCsv(out.map((x) => x.name.split('/').pop())) });
     saveBlob(makeZip(out), multi ? `pecah_svg_${ok.length}berkas.zip` : `${ok[0].name}_pecah.zip`);
   };
 
@@ -145,7 +147,7 @@ export default function SvgSplit({ isDark }) {
                   <div key={o.index} className="rounded-lg border border-white/10 p-1.5 space-y-1">
                     <div className="rounded overflow-hidden" style={CHECKER}><img src={o.url} alt={`objek ${o.index}`} className="w-full h-20 object-contain" /></div>
                     <div className={`text-[10px] font-mono ${sub}`}>#{o.index} · {o.nodes > 0 ? `${o.nodes} titik` : `${o.elements} elemen`}</div>
-                    <button onClick={() => saveBlob(o.blob, `${f.name}_objek${o.index}.svg`)} className="w-full min-h-[32px] rounded border border-white/15 text-[10px] flex items-center justify-center gap-1"><Download className="w-3 h-3" /> SVG</button>
+                    <button onClick={() => saveBlob(o.blob, objName(f.name, o.index))} className="w-full min-h-[32px] rounded border border-white/15 text-[10px] flex items-center justify-center gap-1"><Download className="w-3 h-3" /> SVG</button>
                   </div>
                 ))}
               </div>

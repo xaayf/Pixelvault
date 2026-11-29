@@ -3,6 +3,7 @@ import GlassSelect from './GlassSelect.jsx';
 import { Layers, Loader2, Archive, AlertTriangle, CheckCircle2, UploadCloud, X, Wand2, Square } from 'lucide-react';
 import { SMOOTHNESS, RATIOS, DEFAULT_LIMITS } from './vectorize.js';
 import { makeZip } from './zip.js';
+import { objName, setName, slug, metadataCsv } from './adobe.js';
 import { loadImage, saveBlob, analyzeImg, traceImg, safeName } from './traceRunner.js';
 
 const EDGES = [1000, 1400, 2000];
@@ -96,9 +97,10 @@ export default function BatchTrace({ isDark }) {
   const downloadZip = () => {
     const files = [];
     done.forEach((it) => {
-      files.push({ name: `${it.name}/${it.name}_gabungan.svg`, data: it.svg });
-      it.objects.forEach((o) => files.push({ name: `${it.name}/${it.name}_objek${o.index}.svg`, data: o.svg }));
+      files.push({ name: `${slug(it.name)}/${setName(it.name)}`, data: it.svg });
+      it.objects.forEach((o) => files.push({ name: `${slug(it.name)}/${objName(it.name, o.index)}`, data: o.svg }));
     });
+    files.push({ name: 'adobe_stock_metadata.csv', data: metadataCsv(files.map((f) => f.name.split('/').pop())) });
     saveBlob(makeZip(files), `batch_svg_${done.length}berkas.zip`);
   };
 

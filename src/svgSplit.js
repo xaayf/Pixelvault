@@ -6,6 +6,7 @@
 // Butuh DOM browser (getCTM, getComputedStyle, render ke canvas), jadi tidak jalan di Web Worker.
 
 import { detectBackground, separateObjects } from './vectorize.js';
+import { sizeForMP } from './adobe.js';
 
 const SVGNS = 'http://www.w3.org/2000/svg';
 const GRAPHIC = new Set(['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image', 'use']);
@@ -485,9 +486,6 @@ function finish(list, { doc, root, vb, all, bgPieces, ratio, marginRel }) {
   });
   list = rows.flatMap((r) => r.items.sort((a, b) => a.box.x0 - b.box.x0));
 
-  // skala keluaran: pertahankan ukuran fisik (px per unit) SVG asli
-  const wAttr = parseFloat(root.getAttribute('width'));
-  const unit = Number.isFinite(wAttr) && wAttr > 0 && !/%/.test(root.getAttribute('width')) ? wAttr / vb[2] : 1;
   const ratioVal = (SPLIT_RATIOS[ratio] || SPLIT_RATIOS.asli).value;
   const allEls = [...root.querySelectorAll('*')];
   const ser = new XMLSerializer();
@@ -523,8 +521,10 @@ function finish(list, { doc, root, vb, all, bgPieces, ratio, marginRel }) {
     const x = b.x0 - (W - cw) / 2, y = b.y0 - (H - ch) / 2;
     const r3 = (v) => +v.toFixed(3);
     clone.setAttribute('viewBox', `${r3(x)} ${r3(y)} ${r3(W)} ${r3(H)}`);
-    clone.setAttribute('width', String(Math.round(W * unit)));
-    clone.setAttribute('height', String(Math.round(H * unit)));
+    // artboard ~16 MP (syarat Adobe 15-65 MP)
+    const sz = sizeForMP(W, H);
+    clone.setAttribute('width', String(sz.w));
+    clone.setAttribute('height', String(sz.h));
     clone.removeAttribute('preserveAspectRatio');
     if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', SVGNS);
     const svg = `<?xml version="1.0" encoding="UTF-8"?>\n${ser.serializeToString(clone).replace(/>\s*\n(\s*\n)+/g, '>\n')}\n`;

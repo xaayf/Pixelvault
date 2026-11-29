@@ -6,6 +6,7 @@ import SvgSplit from './SvgSplit.jsx';
 import SvgInspect from './SvgInspect.jsx';
 import { DETAIL_LEVELS, SMOOTHNESS, RATIOS, DEFAULT_LIMITS, meanAbsDiff } from './vectorize.js';
 import { makeZip } from './zip.js';
+import { objName, setName, slug, metadataCsv } from './adobe.js';
 import { outlineSvg, findHotspots, adobeChecklist } from './inspect.js';
 
 const EDGES = [1000, 1400, 2000];
@@ -274,8 +275,9 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
 
   const downloadZip = () => {
     if (!result) return;
-    const files = [{ name: `${name}_gabungan.svg`, data: result.svg }, ...result.objects.map((o) => ({ name: `${name}_objek${o.index}.svg`, data: o.svg }))];
-    saveBlob(makeZip(files), `${name}_svg.zip`);
+    const files = [{ name: setName(name), data: result.svg }, ...result.objects.map((o) => ({ name: objName(name, o.index), data: o.svg }))];
+    files.push({ name: 'adobe_stock_metadata.csv', data: metadataCsv(files.map((f) => f.name)) });
+    saveBlob(makeZip(files), `${slug(name)}_adobe.zip`);
   };
 
   const sub = isDark ? 'text-slate-400' : 'text-slate-500';
@@ -511,16 +513,16 @@ function SingleTrace({ imageUrl, baseName, isDark }) {
                 );
               })()}
               <div className="grid grid-cols-2 gap-2">
-                <button onClick={() => saveBlob(result.svgBlob, `${name}_gabungan.svg`)} className="min-h-[44px] rounded-xl bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"><Download className="w-4 h-4" /> SVG gabungan</button>
+                <button onClick={() => saveBlob(result.svgBlob, setName(name))} className="min-h-[44px] rounded-xl bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"><Download className="w-4 h-4" /> SVG gabungan</button>
                 <button onClick={downloadJpg} className="min-h-[44px] rounded-xl border border-white/15 text-xs font-semibold flex items-center justify-center gap-1.5"><Download className="w-4 h-4" /> Pratinjau JPG</button>
               </div>
-              <button onClick={downloadZip} className="w-full min-h-[44px] rounded-xl bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"><Archive className="w-4 h-4" /> Unduh semua (ZIP: gabungan + {result.objects.length} objek)</button>
+              <button onClick={downloadZip} className="w-full min-h-[44px] rounded-xl bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"><Archive className="w-4 h-4" /> Unduh semua (ZIP: gabungan + {result.objects.length} objek + CSV)</button>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 {result.objects.map((o) => (
                   <div key={o.index} className="rounded-xl border border-white/10 p-2 space-y-1.5">
                     <div className="rounded-lg overflow-hidden" style={CHECKER}><img src={o.url} alt={`objek ${o.index}`} className="w-full h-24 object-contain" /></div>
                     <div className={`text-[10px] font-mono ${sub}`}>Objek {o.index} · {o.stats.nodes} titik · {o.stats.colors} warna</div>
-                    <button onClick={() => saveBlob(o.blob, `${name}_objek${o.index}.svg`)} className="w-full min-h-[36px] rounded-lg border border-white/15 text-[11px] font-medium flex items-center justify-center gap-1"><Download className="w-3.5 h-3.5" /> SVG</button>
+                    <button onClick={() => saveBlob(o.blob, objName(name, o.index))} className="w-full min-h-[36px] rounded-lg border border-white/15 text-[11px] font-medium flex items-center justify-center gap-1"><Download className="w-3.5 h-3.5" /> SVG</button>
                   </div>
                 ))}
               </div>
