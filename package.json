@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "upscale:video": "node --no-warnings scripts/upscale-batch.mjs",
+    "test:video": "node --no-warnings test/verify-video.mjs"
   },
   "dependencies": {
     "imagetracerjs": "^1.2.6",
