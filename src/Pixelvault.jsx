@@ -1346,7 +1346,8 @@ function PixelVaultApplication() {
 
       {/* Main Content Container */}
       <main className="relative z-10 max-w-7xl mx-auto px-4 lg:px-8 pt-6 space-y-6">
-        {/* Preset Target Marketplace Selector Strip */}
+        {/* Preset Target Marketplace Selector Strip — tampil hanya di Tab Studio */}
+        {activeTab === 'studio' && (
         <section className={`p-4 sm:p-5 rounded-2xl border ${isDark ? 'bg-slate-900/80 border-white/10' : 'bg-white border-slate-200 shadow-sm'} backdrop-blur-xl`}>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3.5">
             <div className="flex items-center gap-2">
@@ -1426,6 +1427,7 @@ function PixelVaultApplication() {
             </div>
           )}
         </section>
+        )}
 
         {}
         {/* TAB 1: STUDIO KOMPRESI */}
