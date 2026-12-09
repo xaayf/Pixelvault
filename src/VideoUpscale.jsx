@@ -1,204 +1,84 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   Film, UploadCloud, Download, Play, Pause, Sliders, Terminal,
-  CheckCircle2, AlertTriangle, Copy, Check, RefreshCw, Eye, Sparkles, Volume2
+  CheckCircle2, AlertTriangle, Copy, Check, RefreshCw, Eye, Sparkles,
+  Volume2, Cpu, Smartphone, Share2, Square
 } from 'lucide-react';
+import {
+  createWebGLRenderer,
+  detectBrowserVideoCapabilities,
+  renderVideoWebCodecs,
+  renderVideoRealtimeFallback
+} from './videoEngine.js';
 
 const VIDEO_PRESETS = [
   {
     id: 'muse-abyss-1080p',
-    name: 'Muse Abyss 1080p (Browser & Lokal)',
+    name: 'Muse Abyss 1080p',
+    resMode: '1080p',
     width: 1920,
     height: 1080,
+    fps: 24,
     sharpen: 0.45,
     lut: 'archival-carbon',
     grain: 2,
-    bitrate: 8_000_000,
-    browserSafe: true,
-    desc: '1280×720 → 1920×1080. Cepat di GPU WebGL browser & Mac Intel; anti-banding gelap + LUT Archival Carbon.'
+    bitrate: 10_000_000,
+    desc: '1280×720 → 1920×1080 (24fps). Cepat di iPhone & Mac Intel, anti-banding gelap + LUT Archival Carbon.'
+  },
+  {
+    id: 'muse-abyss-1440p',
+    name: 'Muse Abyss 2K / 1440p',
+    resMode: '1440p',
+    width: 2560,
+    height: 1440,
+    fps: 24,
+    sharpen: 0.50,
+    lut: 'archival-carbon',
+    grain: 2,
+    bitrate: 15_000_000,
+    desc: 'Sweet-spot YouTube VP9/AV1 (2560×1440) — sangat tajam, ringan untuk iPhone WebCodecs MP4.'
   },
   {
     id: 'muse-abyss-4k',
-    name: 'Muse Abyss 4K (Rekomendasi CLI FFmpeg)',
+    name: 'Muse Abyss 4K UHD',
+    resMode: '4k',
     width: 3840,
     height: 2160,
+    fps: 24,
     sharpen: 0.55,
     lut: 'archival-carbon',
     grain: 2,
-    bitrate: 18_000_000,
-    browserSafe: false,
-    desc: '1280×720 → 3840×2160. Render 4K real-time di browser rawan drop-frame; pakai CLI FFmpeg lokal untuk 24fps mulus.'
+    bitrate: 20_000_000,
+    desc: '1280×720 → 3840×2160. Frame-exact MP4 di WebCodecs (otomatis step-down aman jika GPU menolak 4K).'
   },
   {
     id: 'clean-4k-neutral',
-    name: 'Clean 4K Neutral (Rekomendasi CLI FFmpeg)',
+    name: 'Clean 4K Neutral',
+    resMode: '4k',
     width: 3840,
     height: 2160,
+    fps: 24,
     sharpen: 0.40,
     lut: 'none',
     grain: 0,
-    bitrate: 18_000_000,
-    browserSafe: false,
-    desc: 'Upscale 4K netral tanpa LUT warna & tanpa grain (cocok untuk footage arsip terang).'
+    bitrate: 20_000_000,
+    desc: 'Upscale netral tanpa LUT warna & tanpa grain (ideal untuk footage arsip NOAA/MBARI terang).'
   }
 ];
 
-const VERT_SRC = `
-attribute vec2 a_pos;
-varying vec2 v_uv;
-void main() {
-  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
-  gl_Position = vec4(a_pos, 0.0, 1.0);
-}`;
-
-// GPU Fragment Shader: Y-Luma Unsharp Convolution (zero chroma halo) + Archival Carbon LUT + Temporal Film Grain
-const FRAG_SRC = `
-precision mediump float;
-uniform sampler2D u_tex;
-uniform vec2 u_texel;
-uniform float u_sharpen;
-uniform float u_lut;
-uniform float u_grain;
-uniform float u_time;
-uniform float u_orig;
-varying vec2 v_uv;
-
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
-void main() {
-  vec3 c = texture2D(u_tex, v_uv).rgb;
-  if (u_orig > 0.5) {
-    gl_FragColor = vec4(c, 1.0);
-    return;
-  }
-
-  // 1. Y-channel-only 5-tap unsharp mask (prevents chromatic haloing)
-  if (u_sharpen > 0.001) {
-    vec3 n = texture2D(u_tex, v_uv + vec2(0.0, -u_texel.y)).rgb;
-    vec3 s = texture2D(u_tex, v_uv + vec2(0.0,  u_texel.y)).rgb;
-    vec3 e = texture2D(u_tex, v_uv + vec2( u_texel.x, 0.0)).rgb;
-    vec3 w = texture2D(u_tex, v_uv + vec2(-u_texel.x, 0.0)).rgb;
-    vec3 lap = 4.0 * c - (n + s + e + w);
-    float lumDelta = dot(lap, vec3(0.299, 0.587, 0.114)) * (u_sharpen * 0.65);
-    c = clamp(c + vec3(lumDelta), 0.0, 1.0);
-  }
-
-  // 2. Archival Carbon LUT (subtle editorial contrast + restrained saturation + lifted floor)
-  if (u_lut > 0.5) {
-    float luma = dot(c, vec3(0.299, 0.587, 0.114));
-    c = mix(vec3(luma), c, 0.86);
-    c = clamp((c - 0.5) * 1.04 + 0.505, 0.0, 1.0);
-    c = pow(c, vec3(1.02));
-  }
-
-  // 3. Anti-banding micro film grain (prevents dark-abyss compression blocks)
-  if (u_grain > 0.001) {
-    float g = (hash12(gl_FragCoord.xy + floor(u_time * 24.0) * 13.37) - 0.5) * (u_grain * 0.018);
-    c = clamp(c + vec3(g), 0.0, 1.0);
-  }
-
-  gl_FragColor = vec4(c, 1.0);
-}`;
-
-function createWebGLRenderer(canvas) {
-  const gl = canvas.getContext('webgl', {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    stencil: false,
-    preserveDrawingBuffer: true,
-    powerPreference: 'high-performance'
-  });
-  if (!gl) return null;
-
-  const compile = (type, src) => {
-    const sh = gl.createShader(type);
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      gl.deleteShader(sh);
-      return null;
-    }
-    return sh;
-  };
-
-  const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
-  const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
-  if (!vs || !fs) return null;
-
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
-  gl.useProgram(prog);
-
-  const buf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-  const locPos = gl.getAttribLocation(prog, 'a_pos');
-  gl.enableVertexAttribArray(locPos);
-  gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
-
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-  const uTexel = gl.getUniformLocation(prog, 'u_texel');
-  const uSharpen = gl.getUniformLocation(prog, 'u_sharpen');
-  const uLut = gl.getUniformLocation(prog, 'u_lut');
-  const uGrain = gl.getUniformLocation(prog, 'u_grain');
-  const uTime = gl.getUniformLocation(prog, 'u_time');
-  const uOrig = gl.getUniformLocation(prog, 'u_orig');
-
-  return {
-    draw(vid, opts) {
-      if (vid.readyState < 2) return;
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid);
-      gl.uniform2f(uTexel, 1 / Math.max(1, vid.videoWidth), 1 / Math.max(1, vid.videoHeight));
-      gl.uniform1f(uSharpen, opts.sharpen);
-      gl.uniform1f(uLut, opts.lut === 'archival-carbon' ? 1.0 : 0.0);
-      gl.uniform1f(uGrain, opts.grain);
-      gl.uniform1f(uTime, vid.currentTime || 0);
-      gl.uniform1f(uOrig, opts.showOriginal ? 1.0 : 0.0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    },
-    dispose() {
-      gl.deleteTexture(tex);
-      gl.deleteBuffer(buf);
-      gl.deleteProgram(prog);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-    }
-  };
-}
-
-function pickBestRecorderMime() {
-  const candidates = [
-    'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus',
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/mp4',
-    'video/webm'
-  ];
-  if (typeof MediaRecorder === 'undefined') return null;
-  for (const m of candidates) {
-    if (MediaRecorder.isTypeSupported(m)) return m;
-  }
-  return null;
-}
+const RES_OPTIONS = [
+  { id: 'source', label: 'Match Source', width: null, height: null, bitrate: 8_000_000 },
+  { id: '1080p', label: '1080p (1920×1080)', width: 1920, height: 1080, bitrate: 10_000_000 },
+  { id: '1440p', label: '2K (2560×1440)', width: 2560, height: 1440, bitrate: 15_000_000 },
+  { id: '4k', label: '4K (3840×2160)', width: 3840, height: 2160, bitrate: 20_000_000 }
+];
 
 export default function VideoUpscale({ isDark }) {
+  const [caps, setCaps] = useState(null);
   const [presetId, setPresetId] = useState('muse-abyss-1080p');
+  const [resMode, setResMode] = useState('1080p');
+  const [fps, setFps] = useState(24);
+  const [engineMode, setEngineMode] = useState('auto'); // 'auto' | 'webcodecs' | 'realtime'
   const [lut, setLut] = useState('archival-carbon');
   const [sharpen, setSharpen] = useState(0.45);
   const [grain, setGrain] = useState(2);
@@ -212,12 +92,11 @@ export default function VideoUpscale({ isDark }) {
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [statusMsg, setStatusMsg] = useState('');
-  const [fpsWarning, setFpsWarning] = useState('');
+  const [progressInfo, setProgressInfo] = useState({ pct: 0, frame: 0, totalFrames: 0, phase: '' });
+  const [resultInfo, setResultInfo] = useState(null);
+  const [errorMsg, setErrorMsg] = useState('');
   const [outputUrl, setOutputUrl] = useState('');
-  const [outputExt, setOutputExt] = useState('webm');
-  const [outputSizeMB, setOutputSizeMB] = useState(null);
+  const [outputBlob, setOutputBlob] = useState(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const fileInputRef = useRef(null);
@@ -225,20 +104,38 @@ export default function VideoUpscale({ isDark }) {
   const previewCanvasRef = useRef(null);
   const previewGlRef = useRef(null);
   const rafRef = useRef(null);
+  const abortRef = useRef(null);
 
-  const preset = useMemo(
-    () => VIDEO_PRESETS.find((p) => p.id === presetId) || VIDEO_PRESETS[0],
-    [presetId]
-  );
+  useEffect(() => {
+    detectBrowserVideoCapabilities().then(setCaps);
+  }, []);
+
+  const targetDims = useMemo(() => {
+    const opt = RES_OPTIONS.find((r) => r.id === resMode) || RES_OPTIONS[1];
+    if (opt.id === 'source' && meta) {
+      return { width: meta.width, height: meta.height, bitrate: 8_000_000 };
+    }
+    if (meta && meta.width && meta.height) {
+      // Preserve source aspect ratio dynamically (handles both 16:9 and 9:16 Shorts!)
+      const longTarget = opt.width || 1920;
+      const isPortrait = meta.height > meta.width;
+      const w = isPortrait ? Math.round((longTarget * (meta.width / meta.height)) / 2) * 2 : longTarget;
+      const h = isPortrait ? longTarget : Math.round((longTarget * (meta.height / meta.width)) / 2) * 2;
+      return { width: w, height: h, bitrate: opt.bitrate };
+    }
+    return { width: opt.width || 1920, height: opt.height || 1080, bitrate: opt.bitrate };
+  }, [resMode, meta]);
 
   const applyPreset = (id) => {
     const found = VIDEO_PRESETS.find((p) => p.id === id);
     if (!found) return;
     setPresetId(found.id);
+    setResMode(found.resMode);
+    setFps(found.fps);
     setLut(found.lut);
     setSharpen(found.sharpen);
     setGrain(found.grain);
-    setFpsWarning('');
+    setErrorMsg('');
   };
 
   useEffect(() => {
@@ -258,10 +155,10 @@ export default function VideoUpscale({ isDark }) {
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     if (outputUrl) URL.revokeObjectURL(outputUrl);
     setOutputUrl('');
-    setOutputSizeMB(null);
-    setProgress(0);
-    setStatusMsg('');
-    setFpsWarning('');
+    setOutputBlob(null);
+    setResultInfo(null);
+    setErrorMsg('');
+    setProgressInfo({ pct: 0, frame: 0, totalFrames: 0, phase: '' });
     setMeta(null);
     setVideoFile(file);
     setVideoUrl(URL.createObjectURL(file));
@@ -296,8 +193,6 @@ export default function VideoUpscale({ isDark }) {
       previewGlRef.current.draw(vid, opts);
     } else {
       const ctx = canvas.getContext('2d');
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
     }
   };
@@ -332,7 +227,6 @@ export default function VideoUpscale({ isDark }) {
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !meta) return;
-
     const renderLoop = () => {
       drawPreviewFrame(vid, { lut, sharpen, grain, showOriginal });
       if (!vid.paused && !vid.ended) {
@@ -357,176 +251,127 @@ export default function VideoUpscale({ isDark }) {
     }
   };
 
-  const handleBrowserUpscale = async () => {
-    const vid = videoRef.current;
-    if (!vid || !meta || isProcessing) return;
-    const mimeType = pickBestRecorderMime();
-    if (!mimeType) {
-      setStatusMsg('Browser ini tidak mendukung MediaRecorder. Gunakan perintah CLI FFmpeg lokal di bawah.');
-      return;
+  const cancelRender = () => {
+    if (abortRef.current) abortRef.current.abort();
+  };
+
+  const handleHybridRender = async () => {
+    if (!videoFile || !meta || isProcessing) return;
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+      setIsPlaying(false);
     }
 
+    const controller = new AbortController();
+    abortRef.current = controller;
     setIsProcessing(true);
-    setProgress(2);
-    setFpsWarning('');
-    // Cap browser real-time render safely at 1080p unless user explicitly uses local CLI for 4K
-    const renderW = preset.browserSafe ? preset.width : 1920;
-    const renderH = preset.browserSafe ? preset.height : 1080;
-    const renderBitrate = preset.browserSafe ? preset.bitrate : 9_000_000;
-
-    setStatusMsg(
-      preset.browserSafe
-        ? `Merender GPU WebGL ${renderW}×${renderH} (24fps)...`
-        : `Mode browser otomatis dikunci ke ${renderW}×${renderH} agar bebas delay/patah-patah (untuk 4K penuh 3840×2160 gunakan CLI FFmpeg lokal).`
-    );
+    setErrorMsg('');
+    setResultInfo(null);
     if (outputUrl) URL.revokeObjectURL(outputUrl);
     setOutputUrl('');
+    setOutputBlob(null);
+    setProgressInfo({ pct: 1, frame: 0, totalFrames: Math.round(meta.duration * fps), phase: 'Memilih engine optimal...' });
 
-    // Use an isolated offscreen video element so AudioContext never conflicts on repeat runs
-    const recVid = document.createElement('video');
-    recVid.src = videoUrl;
-    recVid.playsInline = true;
-    recVid.muted = false;
-    recVid.crossOrigin = 'anonymous';
-
-    let glRenderer = null;
-    let audioCtx = null;
+    const useWebCodecs =
+      engineMode === 'webcodecs' ||
+      (engineMode === 'auto' && Boolean(caps?.hasWebCodecs && (caps?.supports1080WebCodecs || caps?.supports4kWebCodecs)));
 
     try {
-      await new Promise((resolve, reject) => {
-        recVid.onloadeddata = resolve;
-        recVid.onerror = () => reject(new Error('Gagal memuat stream video'));
-      });
-
-      const workCanvas = document.createElement('canvas');
-      workCanvas.width = renderW;
-      workCanvas.height = renderH;
-      glRenderer = createWebGLRenderer(workCanvas);
-      const fallbackCtx = glRenderer ? null : workCanvas.getContext('2d');
-
-      const drawOnce = () => {
-        if (glRenderer) {
-          glRenderer.draw(recVid, { lut, sharpen, grain, showOriginal: false });
-        } else if (fallbackCtx) {
-          fallbackCtx.imageSmoothingEnabled = true;
-          fallbackCtx.imageSmoothingQuality = 'high';
-          fallbackCtx.drawImage(recVid, 0, 0, renderW, renderH);
+      let res;
+      if (useWebCodecs) {
+        try {
+          res = await renderVideoWebCodecs({
+            file: videoFile,
+            videoUrl,
+            width: targetDims.width,
+            height: targetDims.height,
+            fps,
+            bitrate: targetDims.bitrate,
+            lut,
+            sharpen,
+            grain,
+            signal: controller.signal,
+            onProgress: setProgressInfo
+          });
+        } catch (wcErr) {
+          if (controller.signal.aborted || engineMode === 'webcodecs') throw wcErr;
+          setProgressInfo({ pct: 5, frame: 0, totalFrames: 0, phase: 'WebCodecs tidak cocok, beralih ke WebGL Fallback...' });
+          res = await renderVideoRealtimeFallback({
+            videoUrl,
+            width: targetDims.width,
+            height: targetDims.height,
+            fps,
+            lut,
+            sharpen,
+            grain,
+            signal: controller.signal,
+            onProgress: setProgressInfo
+          });
         }
-      };
-
-      // Pre-warm GPU shader & frame 0 BEFORE starting MediaRecorder (fixes 0:00-0:04 freeze!)
-      recVid.currentTime = 0;
-      await new Promise((res) => {
-        const onS = () => { recVid.removeEventListener('seeked', onS); res(); };
-        recVid.addEventListener('seeked', onS);
-      });
-      drawOnce();
-
-      const canvasStream = workCanvas.captureStream(24);
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (AudioCtx) {
-          audioCtx = new AudioCtx();
-          const source = audioCtx.createMediaElementSource(recVid);
-          const dest = audioCtx.createMediaStreamDestination();
-          source.connect(dest);
-          dest.stream.getAudioTracks().forEach((tr) => canvasStream.addTrack(tr));
-        }
-      } catch {
-        if (recVid.captureStream) {
-          recVid.captureStream().getAudioTracks().forEach((tr) => canvasStream.addTrack(tr));
-        }
+      } else {
+        res = await renderVideoRealtimeFallback({
+          videoUrl,
+          width: targetDims.width,
+          height: targetDims.height,
+          fps,
+          lut,
+          sharpen,
+          grain,
+          signal: controller.signal,
+          onProgress: setProgressInfo
+        });
       }
 
-      const chunks = [];
-      const recorder = new MediaRecorder(canvasStream, {
-        mimeType,
-        videoBitsPerSecond: renderBitrate
+      const url = URL.createObjectURL(res.blob);
+      setOutputUrl(url);
+      setOutputBlob(res.blob);
+      setResultInfo({
+        ...res,
+        sizeMB: Number((res.blob.size / (1024 * 1024)).toFixed(2)),
+        downloadName: `${videoFile.name.replace(/\.[^/.]+$/, '')}_${res.width}x${res.height}_${res.fps}fps.${res.ext}`
       });
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunks.push(e.data);
-      };
-      const stopPromise = new Promise((resolve) => {
-        recorder.onstop = resolve;
-      });
-
-      // Start playback first, wait until decoder actually advances a frame, THEN start MediaRecorder
-      await recVid.play();
-      await new Promise((resolve) => {
-        const waitMotion = () => {
-          drawOnce();
-          if (recVid.currentTime >= 0.03 || recVid.ended) return resolve();
-          requestAnimationFrame(waitMotion);
-        };
-        requestAnimationFrame(waitMotion);
-      });
-
-      const startWall = performance.now();
-      let renderedFrames = 0;
-      recorder.start();
-
-      const useRVFC = typeof recVid.requestVideoFrameCallback === 'function';
-      const pump = () => {
-        if (recVid.ended || recVid.paused) return;
-        drawOnce();
-        renderedFrames += 1;
-        setProgress(Math.min(98, Math.round((recVid.currentTime / Math.max(0.1, recVid.duration)) * 100)));
-        if (useRVFC) recVid.requestVideoFrameCallback(pump);
-        else requestAnimationFrame(pump);
-      };
-      if (useRVFC) recVid.requestVideoFrameCallback(pump);
-      else requestAnimationFrame(pump);
-
-      await new Promise((resolve) => {
-        recVid.onended = resolve;
-      });
-
-      drawOnce();
-      recorder.stop();
-      await stopPromise;
-
-      const elapsedSec = (performance.now() - startWall) / 1000;
-      const effectiveFps = renderedFrames / Math.max(0.2, elapsedSec);
-
-      const blob = new Blob(chunks, { type: mimeType });
-      const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
-      setOutputExt(ext);
-      setOutputUrl(URL.createObjectURL(blob));
-      setOutputSizeMB(Number((blob.size / (1024 * 1024)).toFixed(2)));
-      setProgress(100);
-      setStatusMsg(`Selesai: ${renderW}×${renderH} (${ext.toUpperCase()}, ~${effectiveFps.toFixed(1)} fps efektif) siap diunduh.`);
-      if (effectiveFps < 18) {
-        setFpsWarning(`Perangkat hanya sanggup ~${effectiveFps.toFixed(1)} fps real-time di browser. Untuk hasil 24.00 fps bebas patah-patah, gunakan perintah Batch FFmpeg Lokal di sebelah kanan.`);
-      }
+      setProgressInfo({ pct: 100, frame: res.totalFrames, totalFrames: res.totalFrames, phase: 'Selesai!' });
     } catch (err) {
-      setStatusMsg(`Gagal render di browser: ${err?.message || 'Error tidak dikenal'}. Gunakan CLI FFmpeg lokal di sebelah kanan.`);
+      setErrorMsg(err?.message || 'Render gagal.');
     } finally {
-      recVid.pause();
-      recVid.src = '';
-      if (glRenderer) glRenderer.dispose();
-      if (audioCtx && audioCtx.state !== 'closed') {
-        try { await audioCtx.close(); } catch {}
-      }
+      abortRef.current = null;
       setIsProcessing(false);
-      setIsPlaying(false);
     }
   };
 
+  const handleNativeShare = async () => {
+    if (!outputBlob || !resultInfo) return;
+    try {
+      const file = new File([outputBlob], resultInfo.downloadName, { type: outputBlob.type || 'video/mp4' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: resultInfo.downloadName
+        });
+      }
+    } catch {}
+  };
+
+  const canShareFile = useMemo(() => {
+    return typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  }, []);
+
   const cliCommand = useMemo(() => {
     const inputName = videoFile ? `./02_muse_raw_720p/${videoFile.name}` : './02_muse_raw_720p';
-    const outDir = presetId.includes('1080p') ? './05_upscaled_1080p' : './05_upscaled_4k';
+    const cliPreset = resMode === '1080p' ? 'muse-abyss-1080p' : (lut === 'none' ? 'clean-4k-neutral' : 'muse-abyss-4k');
+    const outDir = resMode === '1080p' ? './05_upscaled_1080p' : './05_upscaled_4k';
     const parts = [
       'npm run upscale:video --',
       `--in "${inputName}"`,
       `--out "${outDir}"`,
-      `--preset ${presetId}`,
+      `--preset ${cliPreset}`,
       `--lut ${lut}`,
       `--grain ${grain}`,
       `--threads ${threads}`
     ];
     if (extractFoley) parts.push('--extract-foley');
     return parts.join(' ');
-  }, [videoFile, presetId, lut, grain, threads, extractFoley]);
+  }, [videoFile, resMode, lut, grain, threads, extractFoley]);
 
   const copyCli = async () => {
     try {
@@ -543,21 +388,32 @@ export default function VideoUpscale({ isDark }) {
 
   return (
     <div className="space-y-5">
-      {/* Top Banner */}
+      {/* Top Banner + Dynamic Hardware Capability Telemetry */}
       <div className={`p-5 rounded-2xl border backdrop-blur-xl ${cardCls}`}>
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <Film className="w-5 h-5 text-cyan-400" />
               <h2 className="text-base sm:text-lg font-bold tracking-tight">
-                Video Upscaler &amp; Muse AI 720p → 1080p / 4K
+                Hybrid Video Upscaler (iPhone + Mac + Batch FFmpeg)
               </h2>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/15 text-cyan-400 border border-cyan-500/30">
-                WebGL GPU + FFmpeg CLI
-              </span>
+              {caps?.hasWebCodecs ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                  <Cpu className="w-3 h-3" /> WebCodecs Frame-Exact MP4 {caps.supports4kWebCodecs ? '(4K Ready)' : '(1080p Ready)'}
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  Fallback WebGL Mode
+                </span>
+              )}
+              {caps?.isIOS && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 flex items-center gap-1">
+                  <Smartphone className="w-3 h-3" /> iOS Safari Ready
+                </span>
+              )}
             </div>
-            <p className={`text-xs mt-1 ${mutedCls}`}>
-              Preview &amp; render cepat <strong>1080p GPU WebGL</strong> langsung di browser (nol <code>ctx.filter</code> CPU bottleneck), plus generator <strong>Batch FFmpeg Lokal</strong> untuk master <strong>4K 24.00 fps presisi</strong> bebas patah-patah.
+            <p className={`text-xs ${mutedCls}`}>
+              Mesin <strong>non-real-time frame-by-frame</strong> (<code>WebCodecs + WebGL GPU + MP4 Muxer</code>) — <strong>nol delay awal &amp; nol drop-frame</strong> di iPhone maupun Mac Intel, mendukung 16:9 maupun 9:16 Shorts secara dinamis.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -573,7 +429,7 @@ export default function VideoUpscale({ isDark }) {
               className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs transition-colors"
             >
               <UploadCloud className="w-4 h-4" />
-              {videoFile ? 'Ganti Video MP4' : 'Upload Klip Video (MP4/WebM)'}
+              {videoFile ? 'Ganti Video' : 'Upload Klip Video (MP4/MOV)'}
             </button>
           </div>
         </div>
@@ -581,45 +437,72 @@ export default function VideoUpscale({ isDark }) {
 
       {/* Main Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left: Controls & Preset */}
+        {/* Left: Presets + Dynamic Resolution / FPS / Engine Controls */}
         <div className={`lg:col-span-5 p-5 rounded-2xl border backdrop-blur-xl space-y-4 ${cardCls}`}>
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-cyan-400">
-            <Sliders className="w-3.5 h-3.5" /> Preset &amp; Kalibrasi Temporal
+            <Sliders className="w-3.5 h-3.5" /> Preset Cepat &amp; Kontrol Dinamis
           </div>
 
-          <div className="space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {VIDEO_PRESETS.map((p) => {
               const active = presetId === p.id;
               return (
                 <button
                   key={p.id}
                   onClick={() => applyPreset(p.id)}
-                  className={`w-full text-left p-3 rounded-xl border transition-all ${
+                  className={`text-left p-2.5 rounded-xl border transition-all ${
                     active
                       ? (isDark ? 'bg-cyan-500/15 border-cyan-400/60' : 'bg-cyan-50 border-cyan-500')
                       : (isDark ? 'bg-white/[0.03] border-white/10 hover:bg-white/[0.06]' : 'bg-slate-50 border-slate-200 hover:bg-slate-100')
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold">{p.name}</span>
-                    <span className={`text-[11px] font-mono ${active ? 'text-cyan-400' : mutedCls}`}>
-                      {p.width}×{p.height}
-                    </span>
+                  <div className="text-xs font-bold">{p.name}</div>
+                  <div className={`text-[10px] font-mono mt-0.5 ${active ? 'text-cyan-400' : mutedCls}`}>
+                    {p.width}×{p.height} • {p.lut === 'none' ? 'Neutral' : 'Carbon'}
                   </div>
-                  <p className={`text-[11px] mt-1 leading-relaxed ${mutedCls}`}>{p.desc}</p>
                 </button>
               );
             })}
           </div>
 
-          {!preset.browserSafe && (
-            <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-200 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <span>
-                <strong>Batas Fisika Browser (4K Real-Time):</strong> Encoding <code>3840×2160</code> real-time di Safari/Mac Intel pasti drop-frame. Tombol browser otomatis mengunci output ke <strong>1080p mulus</strong>; untuk <strong>4K penuh 24fps</strong> salin perintah <strong>Batch FFmpeg Lokal</strong> di sebelah kanan.
-              </span>
+          {/* Dynamic Resolution, FPS & Engine Selectors */}
+          <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-white/10 text-xs">
+            <div>
+              <label className={`block text-[10px] uppercase tracking-wider mb-1 ${mutedCls}`}>Target Resolusi</label>
+              <select
+                value={resMode}
+                onChange={(e) => setResMode(e.target.value)}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs border ${isDark ? 'bg-slate-950 border-white/15' : 'bg-white border-slate-300'}`}
+              >
+                {RES_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
             </div>
-          )}
+            <div>
+              <label className={`block text-[10px] uppercase tracking-wider mb-1 ${mutedCls}`}>Frame Rate (Exact)</label>
+              <select
+                value={fps}
+                onChange={(e) => setFps(Number(e.target.value))}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs border ${isDark ? 'bg-slate-950 border-white/15' : 'bg-white border-slate-300'}`}
+              >
+                <option value={24}>24 fps (Cinema / Muse)</option>
+                <option value={30}>30 fps (Standard)</option>
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label className={`block text-[10px] uppercase tracking-wider mb-1 ${mutedCls}`}>Engine Render Browser</label>
+              <select
+                value={engineMode}
+                onChange={(e) => setEngineMode(e.target.value)}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs border ${isDark ? 'bg-slate-950 border-white/15' : 'bg-white border-slate-300'}`}
+              >
+                <option value="auto">Auto Hybrid (WebCodecs MP4 Frame-Exact → Fallback WebGL)</option>
+                <option value="webcodecs">Paksa WebCodecs MP4 Frame-Exact (Zero Drop Frame)</option>
+                <option value="realtime">Paksa WebGL Real-Time (Legacy)</option>
+              </select>
+            </div>
+          </div>
 
           {/* Sliders */}
           <div className="space-y-3 pt-2 border-t border-white/10">
@@ -691,42 +574,83 @@ export default function VideoUpscale({ isDark }) {
             </div>
           </div>
 
-          {/* Action button */}
+          {/* Render Action + Progress + Cancel */}
           <div className="pt-2 space-y-2.5">
-            <button
-              disabled={!meta || isProcessing}
-              onClick={handleBrowserUpscale}
-              className={`w-full py-2.5 px-4 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all ${
-                !meta || isProcessing
-                  ? 'bg-slate-700/50 text-slate-400 cursor-not-allowed'
-                  : 'bg-gradient-to-r from-cyan-500 to-emerald-400 text-slate-950 hover:opacity-95'
-              }`}
-            >
-              {isProcessing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-              {isProcessing
-                ? `Merender GPU ${progress}%...`
-                : `Render Cepat di Browser (1920×1080 WebGL)`}
-            </button>
+            <div className="flex gap-2">
+              <button
+                disabled={!meta || isProcessing}
+                onClick={handleHybridRender}
+                className={`flex-1 py-2.5 px-4 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all ${
+                  !meta || isProcessing
+                    ? 'bg-slate-700/50 text-slate-400 cursor-not-allowed'
+                    : 'bg-gradient-to-r from-cyan-500 to-emerald-400 text-slate-950 hover:opacity-95'
+                }`}
+              >
+                {isProcessing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                {isProcessing
+                  ? `Merender ${progressInfo.pct}%...`
+                  : `Render Frame-Exact ${targetDims.width}×${targetDims.height} MP4`}
+              </button>
+              {isProcessing && (
+                <button
+                  onClick={cancelRender}
+                  className="px-3 py-2.5 rounded-xl bg-rose-500/20 border border-rose-400/50 text-rose-300 hover:bg-rose-500/30 text-xs font-semibold flex items-center gap-1"
+                >
+                  <Square className="w-3.5 h-3.5" /> Batal
+                </button>
+              )}
+            </div>
 
-            {statusMsg && (
-              <p className={`text-[11px] ${mutedCls}`}>{statusMsg}</p>
-            )}
-
-            {fpsWarning && (
-              <div className="p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-200">
-                {fpsWarning}
+            {isProcessing && (
+              <div className="space-y-1.5">
+                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-200"
+                    style={{ width: `${progressInfo.pct}%` }}
+                  />
+                </div>
+                <p className={`text-[11px] font-mono ${mutedCls}`}>{progressInfo.phase}</p>
               </div>
             )}
 
-            {outputUrl && (
-              <a
-                href={outputUrl}
-                download={`${(videoFile?.name || 'muse_clip').replace(/\.[^/.]+$/, '')}_1080p_webgl.${outputExt}`}
-                className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/30 font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
-              >
-                <Download className="w-4 h-4" />
-                Unduh Hasil Browser (1920×1080 • {outputSizeMB} MB • {outputExt.toUpperCase()})
-              </a>
+            {errorMsg && (
+              <div className="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-[11px] text-rose-200">
+                {errorMsg}
+              </div>
+            )}
+
+            {resultInfo && outputUrl && (
+              <div className="space-y-2 pt-1">
+                <div className="p-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-[11px] text-emerald-200 space-y-0.5">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    {resultInfo.width}×{resultInfo.height} • {resultInfo.fps} fps • {resultInfo.totalFrames} frame ({resultInfo.elapsedSec}s)
+                  </div>
+                  <div className="text-[10px] opacity-85 font-mono">
+                    Engine: {resultInfo.engine} | Audio AAC: {resultInfo.audioIncluded ? 'Sinkron' : 'Senyap/Tidak ada'}
+                    {resultInfo.steppedDown ? ' | Auto step-down sesuai batas GPU' : ''}
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <a
+                    href={outputUrl}
+                    download={resultInfo.downloadName}
+                    className="flex-1 py-2.5 px-3 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/30 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    Unduh {resultInfo.ext.toUpperCase()} ({resultInfo.sizeMB} MB)
+                  </a>
+                  {canShareFile && (
+                    <button
+                      onClick={handleNativeShare}
+                      className="py-2.5 px-3 rounded-xl bg-cyan-500/20 border border-cyan-400/50 text-cyan-300 hover:bg-cyan-500/30 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Share2 className="w-4 h-4" /> Simpan ke Photos
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -748,7 +672,7 @@ export default function VideoUpscale({ isDark }) {
                         : (isDark ? 'border-white/15 text-slate-300' : 'border-slate-300 text-slate-700')
                     }`}
                   >
-                    {showOriginal ? 'Mode: Original 720p' : 'Mode: Enhanced WebGL'}
+                    {showOriginal ? 'Mode: Original' : 'Mode: Enhanced WebGL'}
                   </button>
                   <button
                     onClick={togglePlay}
@@ -781,8 +705,8 @@ export default function VideoUpscale({ isDark }) {
                 }`}
               >
                 <UploadCloud className="w-8 h-8 text-cyan-400" />
-                <p className="text-xs font-semibold">Klik untuk pilih klip Muse AI (.mp4 / .webm)</p>
-                <p className={`text-[11px] ${mutedCls}`}>Otomatis cek rasio 16:9, durasi 5s/10s, dan kegelapan HUD Safe Zone</p>
+                <p className="text-xs font-semibold">Klik untuk pilih klip Muse AI (.mp4 / .mov / .webm)</p>
+                <p className={`text-[11px] ${mutedCls}`}>Otomatis deteksi WebCodecs iPhone/Mac, rasio 16:9/9:16, &amp; HUD Safe Zone</p>
               </div>
             ) : (
               <div className="space-y-3">
@@ -808,15 +732,12 @@ export default function VideoUpscale({ isDark }) {
                       <div className="font-mono font-bold mt-0.5">{meta.width}×{meta.height}</div>
                     </div>
                     <div className={`p-2.5 rounded-xl border ${isDark ? 'bg-black/30 border-white/10' : 'bg-slate-50 border-slate-200'}`}>
-                      <div className={`text-[10px] ${mutedCls}`}>Durasi / Ukuran</div>
-                      <div className="font-mono font-bold mt-0.5">{meta.duration}s • {meta.sizeMB} MB</div>
+                      <div className={`text-[10px] ${mutedCls}`}>Target Output</div>
+                      <div className="font-mono font-bold mt-0.5 text-cyan-400">{targetDims.width}×{targetDims.height}</div>
                     </div>
                     <div className={`p-2.5 rounded-xl border ${isDark ? 'bg-black/30 border-white/10' : 'bg-slate-50 border-slate-200'}`}>
-                      <div className={`text-[10px] ${mutedCls}`}>Rasio 16:9</div>
-                      <div className={`font-semibold mt-0.5 flex items-center gap-1 ${meta.is16x9 ? 'text-emerald-400' : 'text-amber-400'}`}>
-                        {meta.is16x9 ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
-                        {meta.is16x9 ? 'PASS' : 'NON-16:9'}
-                      </div>
+                      <div className={`text-[10px] ${mutedCls}`}>Durasi / Asal</div>
+                      <div className="font-mono font-bold mt-0.5">{meta.duration}s • {meta.sizeMB} MB</div>
                     </div>
                     <div className={`p-2.5 rounded-xl border ${isDark ? 'bg-black/30 border-white/10' : 'bg-slate-50 border-slate-200'}`}>
                       <div className={`text-[10px] ${mutedCls}`}>HUD Zone Luma</div>
@@ -835,7 +756,7 @@ export default function VideoUpscale({ isDark }) {
           <div className={`p-5 rounded-2xl border backdrop-blur-xl space-y-3 ${cardCls}`}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
-                <Terminal className="w-3.5 h-3.5" /> Master 4K Tanpa Drop Frame — Batch FFmpeg Lokal
+                <Terminal className="w-3.5 h-3.5" /> Batch 50+ Klip Offline — FFmpeg Lokal (`hqdn3d` + `gradfun`)
               </div>
               <button
                 onClick={copyCli}
@@ -850,7 +771,7 @@ export default function VideoUpscale({ isDark }) {
             </pre>
             <p className={`text-[11px] flex items-center gap-1.5 ${mutedCls}`}>
               <Volume2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
-              FFmpeg merender <strong>non-real-time (frame-exact 24.00 fps)</strong> dengan <code>hqdn3d + Lanczos + gradfun</code> — hasilnya 100% mulus, audio sinkron tepat 0,00s, dan tidak mungkin delay/patah-patah.
+              Browser WebCodecs ideal untuk <strong>1–5 klip cepat di iPhone/Mac</strong>; untuk 1 episode penuh (45–52 klip + ekstrak foley WAV), jalankan perintah batch FFmpeg di atas.
             </p>
           </div>
         </div>
