@@ -7,45 +7,187 @@ import {
 const VIDEO_PRESETS = [
   {
     id: 'muse-abyss-1080p',
-    name: 'Muse Abyss 1080p (Fast)',
+    name: 'Muse Abyss 1080p (Browser & Lokal)',
     width: 1920,
     height: 1080,
     sharpen: 0.45,
     lut: 'archival-carbon',
     grain: 2,
-    bitrate: 10_000_000,
-    desc: '1280×720 → 1920×1080. Cepat & stabil di browser / Mac Intel, anti-banding gelap + LUT Archival Carbon.'
+    bitrate: 8_000_000,
+    browserSafe: true,
+    desc: '1280×720 → 1920×1080. Cepat di GPU WebGL browser & Mac Intel; anti-banding gelap + LUT Archival Carbon.'
   },
   {
     id: 'muse-abyss-4k',
-    name: 'Muse Abyss 4K (Ultra HD)',
+    name: 'Muse Abyss 4K (Rekomendasi CLI FFmpeg)',
     width: 3840,
     height: 2160,
     sharpen: 0.55,
     lut: 'archival-carbon',
     grain: 2,
-    bitrate: 22_000_000,
-    desc: '1280×720 → 3840×2160. Target master 4K TV; untuk batch >5 klip disarankan pakai CLI FFmpeg lokal.'
+    bitrate: 18_000_000,
+    browserSafe: false,
+    desc: '1280×720 → 3840×2160. Render 4K real-time di browser rawan drop-frame; pakai CLI FFmpeg lokal untuk 24fps mulus.'
   },
   {
     id: 'clean-4k-neutral',
-    name: 'Clean 4K Neutral',
+    name: 'Clean 4K Neutral (Rekomendasi CLI FFmpeg)',
     width: 3840,
     height: 2160,
     sharpen: 0.40,
     lut: 'none',
     grain: 0,
-    bitrate: 22_000_000,
-    desc: 'Upscale 4K netral tanpa LUT warna dan tanpa film grain (cocok untuk footage arsip terang).'
+    bitrate: 18_000_000,
+    browserSafe: false,
+    desc: 'Upscale 4K netral tanpa LUT warna & tanpa grain (cocok untuk footage arsip terang).'
   }
 ];
 
+const VERT_SRC = `
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+// GPU Fragment Shader: Y-Luma Unsharp Convolution (zero chroma halo) + Archival Carbon LUT + Temporal Film Grain
+const FRAG_SRC = `
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+uniform float u_sharpen;
+uniform float u_lut;
+uniform float u_grain;
+uniform float u_time;
+uniform float u_orig;
+varying vec2 v_uv;
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+  vec3 c = texture2D(u_tex, v_uv).rgb;
+  if (u_orig > 0.5) {
+    gl_FragColor = vec4(c, 1.0);
+    return;
+  }
+
+  // 1. Y-channel-only 5-tap unsharp mask (prevents chromatic haloing)
+  if (u_sharpen > 0.001) {
+    vec3 n = texture2D(u_tex, v_uv + vec2(0.0, -u_texel.y)).rgb;
+    vec3 s = texture2D(u_tex, v_uv + vec2(0.0,  u_texel.y)).rgb;
+    vec3 e = texture2D(u_tex, v_uv + vec2( u_texel.x, 0.0)).rgb;
+    vec3 w = texture2D(u_tex, v_uv + vec2(-u_texel.x, 0.0)).rgb;
+    vec3 lap = 4.0 * c - (n + s + e + w);
+    float lumDelta = dot(lap, vec3(0.299, 0.587, 0.114)) * (u_sharpen * 0.65);
+    c = clamp(c + vec3(lumDelta), 0.0, 1.0);
+  }
+
+  // 2. Archival Carbon LUT (subtle editorial contrast + restrained saturation + lifted floor)
+  if (u_lut > 0.5) {
+    float luma = dot(c, vec3(0.299, 0.587, 0.114));
+    c = mix(vec3(luma), c, 0.86);
+    c = clamp((c - 0.5) * 1.04 + 0.505, 0.0, 1.0);
+    c = pow(c, vec3(1.02));
+  }
+
+  // 3. Anti-banding micro film grain (prevents dark-abyss compression blocks)
+  if (u_grain > 0.001) {
+    float g = (hash12(gl_FragCoord.xy + floor(u_time * 24.0) * 13.37) - 0.5) * (u_grain * 0.018);
+    c = clamp(c + vec3(g), 0.0, 1.0);
+  }
+
+  gl_FragColor = vec4(c, 1.0);
+}`;
+
+function createWebGLRenderer(canvas) {
+  const gl = canvas.getContext('webgl', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    preserveDrawingBuffer: true,
+    powerPreference: 'high-performance'
+  });
+  if (!gl) return null;
+
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
+  const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+  if (!vs || !fs) return null;
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const locPos = gl.getAttribLocation(prog, 'a_pos');
+  gl.enableVertexAttribArray(locPos);
+  gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  const uTexel = gl.getUniformLocation(prog, 'u_texel');
+  const uSharpen = gl.getUniformLocation(prog, 'u_sharpen');
+  const uLut = gl.getUniformLocation(prog, 'u_lut');
+  const uGrain = gl.getUniformLocation(prog, 'u_grain');
+  const uTime = gl.getUniformLocation(prog, 'u_time');
+  const uOrig = gl.getUniformLocation(prog, 'u_orig');
+
+  return {
+    draw(vid, opts) {
+      if (vid.readyState < 2) return;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid);
+      gl.uniform2f(uTexel, 1 / Math.max(1, vid.videoWidth), 1 / Math.max(1, vid.videoHeight));
+      gl.uniform1f(uSharpen, opts.sharpen);
+      gl.uniform1f(uLut, opts.lut === 'archival-carbon' ? 1.0 : 0.0);
+      gl.uniform1f(uGrain, opts.grain);
+      gl.uniform1f(uTime, vid.currentTime || 0);
+      gl.uniform1f(uOrig, opts.showOriginal ? 1.0 : 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+    dispose() {
+      gl.deleteTexture(tex);
+      gl.deleteBuffer(buf);
+      gl.deleteProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+    }
+  };
+}
+
 function pickBestRecorderMime() {
   const candidates = [
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/mp4',
     'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4',
     'video/webm'
   ];
   if (typeof MediaRecorder === 'undefined') return null;
@@ -72,6 +214,7 @@ export default function VideoUpscale({ isDark }) {
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusMsg, setStatusMsg] = useState('');
+  const [fpsWarning, setFpsWarning] = useState('');
   const [outputUrl, setOutputUrl] = useState('');
   const [outputExt, setOutputExt] = useState('webm');
   const [outputSizeMB, setOutputSizeMB] = useState(null);
@@ -80,6 +223,7 @@ export default function VideoUpscale({ isDark }) {
   const fileInputRef = useRef(null);
   const videoRef = useRef(null);
   const previewCanvasRef = useRef(null);
+  const previewGlRef = useRef(null);
   const rafRef = useRef(null);
 
   const preset = useMemo(
@@ -94,6 +238,7 @@ export default function VideoUpscale({ isDark }) {
     setLut(found.lut);
     setSharpen(found.sharpen);
     setGrain(found.grain);
+    setFpsWarning('');
   };
 
   useEffect(() => {
@@ -101,6 +246,10 @@ export default function VideoUpscale({ isDark }) {
       if (videoUrl) URL.revokeObjectURL(videoUrl);
       if (outputUrl) URL.revokeObjectURL(outputUrl);
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (previewGlRef.current) {
+        previewGlRef.current.dispose();
+        previewGlRef.current = null;
+      }
     };
   }, [videoUrl, outputUrl]);
 
@@ -112,42 +261,10 @@ export default function VideoUpscale({ isDark }) {
     setOutputSizeMB(null);
     setProgress(0);
     setStatusMsg('');
+    setFpsWarning('');
     setMeta(null);
     setVideoFile(file);
     setVideoUrl(URL.createObjectURL(file));
-  };
-
-  const drawEnhancedFrame = (ctx, vid, w, h, opts) => {
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-
-    if (opts.showOriginal) {
-      ctx.filter = 'none';
-      ctx.drawImage(vid, 0, 0, w, h);
-      return;
-    }
-
-    const contrast = opts.lut === 'archival-carbon' ? 1.05 : 1.0;
-    const saturate = opts.lut === 'archival-carbon' ? 0.86 : 1.0;
-    const brightness = opts.lut === 'archival-carbon' ? 1.01 : 1.0;
-    const sharpContrast = 1 + opts.sharpen * 0.08;
-
-    ctx.filter = `contrast(${(contrast * sharpContrast).toFixed(3)}) saturate(${saturate.toFixed(2)}) brightness(${brightness.toFixed(3)})`;
-    ctx.drawImage(vid, 0, 0, w, h);
-    ctx.filter = 'none';
-
-    // Subtle anti-banding film grain (lightweight tiled pattern to keep 24fps smooth)
-    if (opts.grain > 0) {
-      const alpha = Math.min(0.06, opts.grain * 0.014);
-      ctx.fillStyle = `rgba(239, 236, 230, ${alpha.toFixed(3)})`;
-      const step = Math.max(4, Math.round(w / 240));
-      const seed = Math.floor((vid.currentTime || 0) * 24) * 17;
-      for (let i = 0; i < 420; i++) {
-        const px = ((i * 73856093 + seed * 19349663) >>> 0) % w;
-        const py = ((i * 83492791 + seed * 2971215073) >>> 0) % h;
-        ctx.fillRect(px, py, step * 0.35, step * 0.35);
-      }
-    }
   };
 
   const inspectHudDarkness = (vid) => {
@@ -169,6 +286,22 @@ export default function VideoUpscale({ isDark }) {
     return Number((sum / Math.max(1, n)).toFixed(1));
   };
 
+  const drawPreviewFrame = (vid, opts) => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || !vid) return;
+    if (!previewGlRef.current) {
+      previewGlRef.current = createWebGLRenderer(canvas);
+    }
+    if (previewGlRef.current) {
+      previewGlRef.current.draw(vid, opts);
+    } else {
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    }
+  };
+
   const handleLoadedMetadata = () => {
     const vid = videoRef.current;
     if (!vid) return;
@@ -178,7 +311,6 @@ export default function VideoUpscale({ isDark }) {
     const ratio = h ? w / h : 0;
     const is16x9 = Math.abs(ratio - 16 / 9) <= 0.03;
 
-    // Seek briefly to 0.5s to inspect HUD safe-zone luma
     const onSeeked = () => {
       vid.removeEventListener('seeked', onSeeked);
       const hudLuma = inspectHudDarkness(vid);
@@ -191,12 +323,7 @@ export default function VideoUpscale({ isDark }) {
         hudLuma,
         hudOk: hudLuma <= 38
       });
-      if (previewCanvasRef.current) {
-        const pctx = previewCanvasRef.current.getContext('2d');
-        drawEnhancedFrame(pctx, vid, previewCanvasRef.current.width, previewCanvasRef.current.height, {
-          lut, sharpen, grain, showOriginal
-        });
-      }
+      drawPreviewFrame(vid, { lut, sharpen, grain, showOriginal });
     };
     vid.addEventListener('seeked', onSeeked);
     vid.currentTime = Math.min(0.5, Math.max(0, dur * 0.1));
@@ -204,12 +331,10 @@ export default function VideoUpscale({ isDark }) {
 
   useEffect(() => {
     const vid = videoRef.current;
-    const canvas = previewCanvasRef.current;
-    if (!vid || !canvas || !meta) return;
-    const ctx = canvas.getContext('2d');
+    if (!vid || !meta) return;
 
     const renderLoop = () => {
-      drawEnhancedFrame(ctx, vid, canvas.width, canvas.height, { lut, sharpen, grain, showOriginal });
+      drawPreviewFrame(vid, { lut, sharpen, grain, showOriginal });
       if (!vid.paused && !vid.ended) {
         rafRef.current = requestAnimationFrame(renderLoop);
       }
@@ -243,86 +368,125 @@ export default function VideoUpscale({ isDark }) {
 
     setIsProcessing(true);
     setProgress(2);
-    setStatusMsg(`Merender ${preset.width}×${preset.height} di browser (audio asli dipertahankan)...`);
+    setFpsWarning('');
+    // Cap browser real-time render safely at 1080p unless user explicitly uses local CLI for 4K
+    const renderW = preset.browserSafe ? preset.width : 1920;
+    const renderH = preset.browserSafe ? preset.height : 1080;
+    const renderBitrate = preset.browserSafe ? preset.bitrate : 9_000_000;
+
+    setStatusMsg(
+      preset.browserSafe
+        ? `Merender GPU WebGL ${renderW}×${renderH} (24fps)...`
+        : `Mode browser otomatis dikunci ke ${renderW}×${renderH} agar bebas delay/patah-patah (untuk 4K penuh 3840×2160 gunakan CLI FFmpeg lokal).`
+    );
     if (outputUrl) URL.revokeObjectURL(outputUrl);
     setOutputUrl('');
 
+    // Use an isolated offscreen video element so AudioContext never conflicts on repeat runs
+    const recVid = document.createElement('video');
+    recVid.src = videoUrl;
+    recVid.playsInline = true;
+    recVid.muted = false;
+    recVid.crossOrigin = 'anonymous';
+
+    let glRenderer = null;
+    let audioCtx = null;
+
     try {
+      await new Promise((resolve, reject) => {
+        recVid.onloadeddata = resolve;
+        recVid.onerror = () => reject(new Error('Gagal memuat stream video'));
+      });
+
       const workCanvas = document.createElement('canvas');
-      workCanvas.width = preset.width;
-      workCanvas.height = preset.height;
-      const wctx = workCanvas.getContext('2d');
+      workCanvas.width = renderW;
+      workCanvas.height = renderH;
+      glRenderer = createWebGLRenderer(workCanvas);
+      const fallbackCtx = glRenderer ? null : workCanvas.getContext('2d');
+
+      const drawOnce = () => {
+        if (glRenderer) {
+          glRenderer.draw(recVid, { lut, sharpen, grain, showOriginal: false });
+        } else if (fallbackCtx) {
+          fallbackCtx.imageSmoothingEnabled = true;
+          fallbackCtx.imageSmoothingQuality = 'high';
+          fallbackCtx.drawImage(recVid, 0, 0, renderW, renderH);
+        }
+      };
+
+      // Pre-warm GPU shader & frame 0 BEFORE starting MediaRecorder (fixes 0:00-0:04 freeze!)
+      recVid.currentTime = 0;
+      await new Promise((res) => {
+        const onS = () => { recVid.removeEventListener('seeked', onS); res(); };
+        recVid.addEventListener('seeked', onS);
+      });
+      drawOnce();
 
       const canvasStream = workCanvas.captureStream(24);
-
-      // Attach original audio track when available
-      let audioCtx = null;
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (AudioCtx) {
           audioCtx = new AudioCtx();
-          const source = audioCtx.createMediaElementSource(vid);
+          const source = audioCtx.createMediaElementSource(recVid);
           const dest = audioCtx.createMediaStreamDestination();
           source.connect(dest);
-          source.connect(audioCtx.destination);
           dest.stream.getAudioTracks().forEach((tr) => canvasStream.addTrack(tr));
         }
       } catch {
-        // Already connected or silent clip — fallback to video-only stream gracefully
-        if (vid.captureStream) {
-          const vs = vid.captureStream();
-          vs.getAudioTracks().forEach((tr) => canvasStream.addTrack(tr));
+        if (recVid.captureStream) {
+          recVid.captureStream().getAudioTracks().forEach((tr) => canvasStream.addTrack(tr));
         }
       }
 
       const chunks = [];
       const recorder = new MediaRecorder(canvasStream, {
         mimeType,
-        videoBitsPerSecond: preset.bitrate
+        videoBitsPerSecond: renderBitrate
       });
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) chunks.push(e.data);
       };
-
-      const donePromise = new Promise((resolve) => {
-        recorder.onstop = () => resolve();
+      const stopPromise = new Promise((resolve) => {
+        recorder.onstop = resolve;
       });
 
-      vid.pause();
-      vid.muted = false;
-      vid.currentTime = 0;
-      await new Promise((res) => {
-        const onS = () => { vid.removeEventListener('seeked', onS); res(); };
-        vid.addEventListener('seeked', onS);
+      // Start playback first, wait until decoder actually advances a frame, THEN start MediaRecorder
+      await recVid.play();
+      await new Promise((resolve) => {
+        const waitMotion = () => {
+          drawOnce();
+          if (recVid.currentTime >= 0.03 || recVid.ended) return resolve();
+          requestAnimationFrame(waitMotion);
+        };
+        requestAnimationFrame(waitMotion);
       });
 
-      recorder.start(250);
-      await vid.play();
+      const startWall = performance.now();
+      let renderedFrames = 0;
+      recorder.start();
 
-      const drawTick = () => {
-        if (vid.ended || vid.paused) return;
-        drawEnhancedFrame(wctx, vid, workCanvas.width, workCanvas.height, {
-          lut, sharpen, grain, showOriginal: false
-        });
-        const pct = Math.min(98, Math.round((vid.currentTime / Math.max(0.1, vid.duration)) * 100));
-        setProgress(pct);
-        requestAnimationFrame(drawTick);
+      const useRVFC = typeof recVid.requestVideoFrameCallback === 'function';
+      const pump = () => {
+        if (recVid.ended || recVid.paused) return;
+        drawOnce();
+        renderedFrames += 1;
+        setProgress(Math.min(98, Math.round((recVid.currentTime / Math.max(0.1, recVid.duration)) * 100)));
+        if (useRVFC) recVid.requestVideoFrameCallback(pump);
+        else requestAnimationFrame(pump);
       };
-      drawTick();
+      if (useRVFC) recVid.requestVideoFrameCallback(pump);
+      else requestAnimationFrame(pump);
 
       await new Promise((resolve) => {
-        const onEnded = () => {
-          vid.removeEventListener('ended', onEnded);
-          resolve();
-        };
-        vid.addEventListener('ended', onEnded);
+        recVid.onended = resolve;
       });
 
+      drawOnce();
       recorder.stop();
-      await donePromise;
-      if (audioCtx && audioCtx.state !== 'closed') {
-        try { await audioCtx.close(); } catch {}
-      }
+      await stopPromise;
+
+      const elapsedSec = (performance.now() - startWall) / 1000;
+      const effectiveFps = renderedFrames / Math.max(0.2, elapsedSec);
 
       const blob = new Blob(chunks, { type: mimeType });
       const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
@@ -330,10 +494,19 @@ export default function VideoUpscale({ isDark }) {
       setOutputUrl(URL.createObjectURL(blob));
       setOutputSizeMB(Number((blob.size / (1024 * 1024)).toFixed(2)));
       setProgress(100);
-      setStatusMsg(`Selesai: ${preset.width}×${preset.height} (${ext.toUpperCase()}) siap diunduh.`);
+      setStatusMsg(`Selesai: ${renderW}×${renderH} (${ext.toUpperCase()}, ~${effectiveFps.toFixed(1)} fps efektif) siap diunduh.`);
+      if (effectiveFps < 18) {
+        setFpsWarning(`Perangkat hanya sanggup ~${effectiveFps.toFixed(1)} fps real-time di browser. Untuk hasil 24.00 fps bebas patah-patah, gunakan perintah Batch FFmpeg Lokal di sebelah kanan.`);
+      }
     } catch (err) {
-      setStatusMsg(`Gagal render di browser: ${err?.message || 'Error tidak dikenal'}. Gunakan CLI FFmpeg lokal di bawah.`);
+      setStatusMsg(`Gagal render di browser: ${err?.message || 'Error tidak dikenal'}. Gunakan CLI FFmpeg lokal di sebelah kanan.`);
     } finally {
+      recVid.pause();
+      recVid.src = '';
+      if (glRenderer) glRenderer.dispose();
+      if (audioCtx && audioCtx.state !== 'closed') {
+        try { await audioCtx.close(); } catch {}
+      }
       setIsProcessing(false);
       setIsPlaying(false);
     }
@@ -380,11 +553,11 @@ export default function VideoUpscale({ isDark }) {
                 Video Upscaler &amp; Muse AI 720p → 1080p / 4K
               </h2>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/15 text-cyan-400 border border-cyan-500/30">
-                NEW v1.1
+                WebGL GPU + FFmpeg CLI
               </span>
             </div>
             <p className={`text-xs mt-1 ${mutedCls}`}>
-              Uji langsung klip <strong>Muse AI (720p/24fps)</strong> di browser dengan audit <strong>HUD Safe Zone</strong> + LUT <strong>Archival Carbon</strong> + anti-banding grain, atau salin perintah <strong>Batch FFmpeg Lokal</strong> (<code>hqdn3d + gradfun</code>) untuk produksi penuh.
+              Preview &amp; render cepat <strong>1080p GPU WebGL</strong> langsung di browser (nol <code>ctx.filter</code> CPU bottleneck), plus generator <strong>Batch FFmpeg Lokal</strong> untuk master <strong>4K 24.00 fps presisi</strong> bebas patah-patah.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -439,6 +612,15 @@ export default function VideoUpscale({ isDark }) {
             })}
           </div>
 
+          {!preset.browserSafe && (
+            <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                <strong>Batas Fisika Browser (4K Real-Time):</strong> Encoding <code>3840×2160</code> real-time di Safari/Mac Intel pasti drop-frame. Tombol browser otomatis mengunci output ke <strong>1080p mulus</strong>; untuk <strong>4K penuh 24fps</strong> salin perintah <strong>Batch FFmpeg Lokal</strong> di sebelah kanan.
+              </span>
+            </div>
+          )}
+
           {/* Sliders */}
           <div className="space-y-3 pt-2 border-t border-white/10">
             <div className="flex items-center justify-between text-xs">
@@ -462,7 +644,7 @@ export default function VideoUpscale({ isDark }) {
 
             <div>
               <div className="flex justify-between text-xs mb-1">
-                <span className="font-medium">Luma Detail Sharpen</span>
+                <span className="font-medium">Luma Detail Sharpen (GPU)</span>
                 <span className="font-mono text-cyan-400">{Math.round(sharpen * 100)}%</span>
               </div>
               <input
@@ -521,21 +703,29 @@ export default function VideoUpscale({ isDark }) {
               }`}
             >
               {isProcessing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-              {isProcessing ? `Merender ${progress}%...` : `Render Video ${preset.width}×${preset.height} di Browser`}
+              {isProcessing
+                ? `Merender GPU ${progress}%...`
+                : `Render Cepat di Browser (1920×1080 WebGL)`}
             </button>
 
             {statusMsg && (
               <p className={`text-[11px] ${mutedCls}`}>{statusMsg}</p>
             )}
 
+            {fpsWarning && (
+              <div className="p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-200">
+                {fpsWarning}
+              </div>
+            )}
+
             {outputUrl && (
               <a
                 href={outputUrl}
-                download={`${(videoFile?.name || 'muse_clip').replace(/\.[^/.]+$/, '')}_${preset.id}.${outputExt}`}
+                download={`${(videoFile?.name || 'muse_clip').replace(/\.[^/.]+$/, '')}_1080p_webgl.${outputExt}`}
                 className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/30 font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
               >
                 <Download className="w-4 h-4" />
-                Unduh Hasil ({preset.width}×{preset.height} • {outputSizeMB} MB • {outputExt.toUpperCase()})
+                Unduh Hasil Browser (1920×1080 • {outputSizeMB} MB • {outputExt.toUpperCase()})
               </a>
             )}
           </div>
@@ -546,7 +736,7 @@ export default function VideoUpscale({ isDark }) {
           <div className={`p-5 rounded-2xl border backdrop-blur-xl space-y-4 ${cardCls}`}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-cyan-400">
-                <Eye className="w-3.5 h-3.5" /> Live Preview &amp; Muse QC Telemetry
+                <Eye className="w-3.5 h-3.5" /> Live WebGL Preview &amp; Muse QC Telemetry
               </div>
               {meta && (
                 <div className="flex items-center gap-2">
@@ -558,7 +748,7 @@ export default function VideoUpscale({ isDark }) {
                         : (isDark ? 'border-white/15 text-slate-300' : 'border-slate-300 text-slate-700')
                     }`}
                   >
-                    {showOriginal ? 'Mode: Original 720p' : 'Mode: Enhanced Preview'}
+                    {showOriginal ? 'Mode: Original 720p' : 'Mode: Enhanced WebGL'}
                   </button>
                   <button
                     onClick={togglePlay}
@@ -571,7 +761,6 @@ export default function VideoUpscale({ isDark }) {
               )}
             </div>
 
-            {/* Hidden source video element */}
             {videoUrl && (
               <video
                 ref={videoRef}
@@ -604,7 +793,6 @@ export default function VideoUpscale({ isDark }) {
                     height={540}
                     className="w-full aspect-video block"
                   />
-                  {/* Visual Top-Left HUD Safe Zone guide box */}
                   <div
                     className="pointer-events-none absolute top-0 left-0 border-r border-b border-dashed border-cyan-400/60 bg-cyan-400/5 px-1.5 py-0.5 text-[9px] font-mono text-cyan-300"
                     style={{ width: '18%', height: '12%' }}
@@ -647,7 +835,7 @@ export default function VideoUpscale({ isDark }) {
           <div className={`p-5 rounded-2xl border backdrop-blur-xl space-y-3 ${cardCls}`}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
-                <Terminal className="w-3.5 h-3.5" /> Batch FFmpeg Lokal (Temporal `hqdn3d` + `gradfun` Debanding)
+                <Terminal className="w-3.5 h-3.5" /> Master 4K Tanpa Drop Frame — Batch FFmpeg Lokal
               </div>
               <button
                 onClick={copyCli}
@@ -662,7 +850,7 @@ export default function VideoUpscale({ isDark }) {
             </pre>
             <p className={`text-[11px] flex items-center gap-1.5 ${mutedCls}`}>
               <Volume2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
-              Untuk produksi 45–52 klip per episode, jalankan perintah di atas pada repo <code>Pixelvault</code> lokal agar memakai FFmpeg <code>hqdn3d</code> + <code>gradfun</code> tanpa membebani RAM browser.
+              FFmpeg merender <strong>non-real-time (frame-exact 24.00 fps)</strong> dengan <code>hqdn3d + Lanczos + gradfun</code> — hasilnya 100% mulus, audio sinkron tepat 0,00s, dan tidak mungkin delay/patah-patah.
             </p>
           </div>
         </div>
