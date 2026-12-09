@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import DefectScanner from './DefectScanner.jsx';
 import VectorTrace from './VectorTrace.jsx';
+import VideoUpscale from './VideoUpscale.jsx';
 import GlassSelect from './GlassSelect.jsx';
 import {
   ShieldCheck, Sparkles, Sliders, UploadCloud, Download, Layers, ZoomIn,
   CheckCircle2, AlertTriangle, Info, RefreshCw, Trash2, Settings, Sun, Moon,
   FileImage, Cpu, HardDrive, Maximize2, ArrowRight, Eye, Check, X, Terminal,
   Gauge, Lock, Unlock, Award, Zap, Image as ImageIcon, HelpCircle, Columns,
-  Crop, Activity, FileCheck, FolderDown, Tag, Wand2, Shield, FileWarning, FlaskConical, Shapes
+  Crop, Activity, FileCheck, FolderDown, Tag, Wand2, Shield, FileWarning, FlaskConical, Shapes, Film
 } from 'lucide-react';
 
 const PRESETS = [
@@ -1297,6 +1298,7 @@ function PixelVaultApplication() {
             { id: 'studio', label: 'Studio', icon: Sliders },
             { id: 'inspect', label: 'Inspeksi', icon: ZoomIn },
             { id: 'vector', label: 'Auto-Trace', icon: Shapes },
+            { id: 'video', label: 'Video 4K', icon: Film },
             { id: 'batch', label: `Batch${batchQueue.length ? ` (${batchQueue.length})` : ''}`, icon: Layers }
           ].map((tab) => {
             const Icon = tab.icon;
@@ -2341,6 +2343,10 @@ function PixelVaultApplication() {
           />
         )}
 
+        {activeTab === 'video' && (
+          <VideoUpscale isDark={isDark} />
+        )}
+
         {}
         {/* TAB 3: BATCH QUEUE */}
         {activeTab === 'batch' && (
@@ -2507,8 +2513,9 @@ function PixelVaultApplication() {
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 h-16 bg-[#070A12]/95 border-t border-white/10 backdrop-blur-xl flex items-center justify-around px-2">
         {[
           { id: 'studio', label: 'Studio', icon: Sliders },
-          { id: 'inspect', label: 'Inspeksi DPI', icon: ZoomIn },
+          { id: 'inspect', label: 'Inspeksi', icon: ZoomIn },
           { id: 'vector', label: 'Trace', icon: Shapes },
+          { id: 'video', label: 'Video 4K', icon: Film },
           { id: 'batch', label: `Batch (${batchQueue.length})`, icon: Layers }
         ].map((tab) => {
           const Icon = tab.icon;
